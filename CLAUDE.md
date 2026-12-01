@@ -6,7 +6,7 @@ The static site at https://www.glug-wine.com: plain HTML, CSS and a little JS, w
 
 - `index.html`, `styles.css`, `assets/`: the landing page with its fonts, badges, logos and photos.
 - `waitlist/` (form, `thanks/`, `error/`): the form posts to the Supabase `waitlist-signup` function.
-- `u/`, `l/`, `s/`: the share pages for a public profile, a shared log and a shared menu scan, rewritten from `/u/:id`, `/l/:id` and `/s/:id`. `/l` and `/s` run `share.js`, which reads glug-app's public `share-view` function; `/u` has a small inline script.
+- `u/`, `l/`, `s/`, `c/`: the share pages for a public profile, a shared log, a shared menu scan and a shared collection, rewritten from `/u/:id`, `/l/:id`, `/s/:id` and `/c/:id`. `/l`, `/s` and `/c` run `share.js`, which reads glug-app's public `share-view` function; `/u` has a small inline script. `/c/*` is not in the association file yet (README.md).
 - `.well-known/`: `apple-app-site-association` and `assetlinks.json`, the Universal Links and App Links files for `com.glug.app`, served as `application/json` by `vercel.json`.
 - `auth/reset/` and `auth/reset.js`: what a password-reset link shows when it does not open the app. The page never reads the token and has its own CSP.
 - `privacy/`, `terms/`, `support/`, `delete-account/`: the policy and support pages.

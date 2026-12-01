@@ -1,22 +1,29 @@
 /*
- * share.js: the one script behind /l/<id> (a shared log) and /s/<id> (a menu
- * scan's shared top picks). The page's only data source is the public
- * share-view Edge Function (glug-app, docs/architecture/SHARE_LINKS_PLAN.md,
- * sections 9 and 10): one plain GET with no custom header and no credential,
- * so no preflight; no cookie, no storage, no analytics, no other request.
+ * share.js: the one script behind /l/<id> (a shared log), /s/<id> (a menu
+ * scan's shared top picks) and /c/<id> (a shared collection). The page's only
+ * data source is the public share-view Edge Function (glug-app,
+ * docs/architecture/SHARE_LINKS_PLAN.md, sections 9 and 10 and "Collection
+ * links"): one plain GET with no custom header and no credential, so no
+ * preflight; no cookie, no storage, no analytics, no other request.
  *
  * Every string from the answer goes in with textContent (nothing in this file
  * assigns markup); an avatar <img> is set only for a URL under the project's
- * public avatars bucket, otherwise the initial is drawn; the Open in Glug
- * button is glug://l/<id> or glug://s/<id>, built from the validated id alone,
- * and never an automatic redirect (Safari shows an error dialog when the app
- * is not installed). The pages carry a CSP of script-src 'self', so this file
- * is loaded with defer and the HTML has no inline script, style or handler.
+ * public avatars bucket, otherwise the initial is drawn (always for a
+ * collection's owner: that answer carries no photo); the Open in Glug button
+ * is glug://l/<id>, glug://s/<id> or glug://c/<id>, built from the validated
+ * id alone, and never an automatic redirect (Safari shows an error dialog when
+ * the app is not installed). The pages carry a CSP of script-src 'self', so
+ * this file is loaded with defer and the HTML has no inline script, style or
+ * handler.
  *
  * States: loading (the logo and a placeholder line), visible (the card and
  * the button), private (one line and nothing about the item or the person),
  * gone (one line), error (one line; a reload retries). A path that is not a
- * well-formed UUID is gone, with no request made.
+ * well-formed UUID is gone, with no request made. A collection has no private
+ * and no gone: share-view answers visible or unavailable, and unavailable, like
+ * a path that is not a well-formed UUID, is one generic page (one line, and
+ * the button when there is an id) that never says whether the collection
+ * exists.
  */
 (function () {
   'use strict';
@@ -25,9 +32,9 @@
   var AVATAR_PREFIX = 'https://txjfbiriyceabushptlp.supabase.co/storage/v1/object/public/avatars/';
   var AVATAR_REST = /^[A-Za-z0-9._\/-]+$/;
   var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  var PATH = /^\/(l|s)\/([^\/]+)\/?$/;
-  var KIND_OF_SEGMENT = { l: 'log', s: 'scan' };
-  var SEGMENT_OF_KIND = { log: 'l', scan: 's' };
+  var PATH = /^\/(l|s|c)\/([^\/]+)\/?$/;
+  var KIND_OF_SEGMENT = { l: 'log', s: 'scan', c: 'collection' };
+  var SEGMENT_OF_KIND = { log: 'l', scan: 's', collection: 'c' };
   var UNKNOWN_VINTAGE = 'UNKNOWN';
   /* Fixed English abbreviations, never Intl output, so "Sep" never becomes
      "Sept" with a browser's ICU data: the app's table (glug-app
@@ -51,13 +58,19 @@
     at: 'at',
     picksAt: 'My top picks at',
     picks: 'My top picks',
+    myCollection: 'My collection',
     rare: 'Rare',
     rated: 'Rated ',
     percentMatch: ' percent match',
     privateLog: 'This log is private',
     privateScan: 'These picks are private',
+    sharedCollection: 'Someone shared a Glug collection with you.',
     gone: 'This is no longer available.',
     error: "Couldn't load this. Try again in a moment.",
+    /* A collection's count ("1 wine", "12 wines"), the app's
+       WINE_LIST_COPY.wines, and the line under a list the answer cut short. */
+    wines: function (n) { return n === 1 ? '1 wine' : n + ' wines'; },
+    more: function (n) { return 'and ' + n + ' more in Glug'; },
   };
 
   var stage = document.getElementById('share-stage');
@@ -107,6 +120,21 @@
     show(el('h1', 'tagline', sentence));
   }
 
+  /* The Open in Glug button for a validated id: glug://<segment>/<id>. */
+  function offerApp(kind, id) {
+    button.href = 'glug://' + SEGMENT_OF_KIND[kind] + '/' + id;
+    button.hidden = false;
+  }
+
+  /* A collection's one page for everything share-view will not show (no such
+     id, not Public, a private profile) and for a path with no well-formed id:
+     the same line every time, so it never says whether the collection
+     exists, and the button when there is an id to open. */
+  function showCollectionGeneric(id) {
+    showLine(COPY.sharedCollection);
+    if (id) offerApp('collection', id);
+  }
+
   /* The kind and the id from the path, or null: not a well-formed UUID, or a
      segment that is not this page's. The raw path is tested, so a percent
      escape never passes. */
@@ -138,14 +166,23 @@
 
   function render(link, body) {
     if (!body || typeof body !== 'object' || body.kind !== link.kind) return showLine(COPY.error);
+    // A collection is answered visible or unavailable, never private or gone.
+    if (link.kind === 'collection') {
+      if (body.status === 'visible' && body.collection && typeof body.collection === 'object') {
+        show(collectionCard(body.owner, body.collection));
+        offerApp(link.kind, link.id);
+        return;
+      }
+      if (body.status === 'unavailable') return showCollectionGeneric(link.id);
+      return showLine(COPY.error);
+    }
     switch (body.status) {
       case 'visible': {
         var item = link.kind === 'log' ? body.log : body.scan;
         if (!item || typeof item !== 'object') return showLine(COPY.error);
         var card = link.kind === 'log' ? logCard(body.sharer, item) : scanCard(body.sharer, item);
         show(card);
-        button.href = 'glug://' + SEGMENT_OF_KIND[link.kind] + '/' + link.id;
-        button.hidden = false;
+        offerApp(link.kind, link.id);
         return;
       }
       case 'private':
@@ -460,12 +497,93 @@
     return card;
   }
 
+  /* ── The collection card ────────────────────────────────────────── */
+
+  /* The four colours of the app's WineColorDot, looked up with hasOwn. */
+  var COLOR_CLASS = {
+    Red: 'share-color-red',
+    White: 'share-color-white',
+    'Rosé': 'share-color-rose',
+    Orange: 'share-color-orange',
+  };
+
+  /* One wine, as a scan pick's row without the pill: the producer above (left
+     out when the name repeats it), then a colour dot, the name and its
+     vintage. The dot is decoration; the colour word is read out after the
+     vintage instead. A wine with no colour has neither, as in the app. A wine
+     with no name is named by its producer, as the app's row reads it
+     (feedWineTitle); one with neither is not drawn (share-view drops those). */
+  function collectionRow(wine) {
+    var producer = str(wine.producer);
+    var name = str(wine.name);
+    if (!name) {
+      name = producer;
+      producer = null;
+    }
+    if (!name) return null;
+    if (producer && nameRepeatsProducer(producer, name)) producer = null;
+
+    var row = el('li', 'share-pick');
+    var column = el('div', 'share-pick-text');
+    if (producer) {
+      var producerLine = el('span', 'share-pick-producer-line');
+      producerLine.appendChild(el('span', 'share-pick-producer', producer));
+      column.appendChild(producerLine);
+    }
+    var line = wineLine('share-pick-name', name, vintageOf(wine.vintage));
+    if (hasOwn(COLOR_CLASS, wine.color)) {
+      var dot = el('span', 'share-color-dot ' + COLOR_CLASS[wine.color]);
+      dot.setAttribute('aria-hidden', 'true');
+      line.insertBefore(dot, line.firstChild);
+      line.appendChild(el('span', 'share-sr', ', ' + wine.color));
+    }
+    column.appendChild(line);
+    row.appendChild(column);
+    return row;
+  }
+
+  /* The owner (the name and the initial, never a photo), "My collection" over
+     the collection's name, the count, then one row per wine the answer
+     carries, and a last line for the wines it left out. */
+  function collectionCard(owner, collection) {
+    var card = el('article', 'share-card');
+    card.setAttribute('data-share-card', 'collection');
+    var o = owner && typeof owner === 'object' ? owner : {};
+    card.appendChild(header({ name: o.name, avatar_url: null }));
+
+    var main = el('div', 'share-main');
+    var name = str(collection.name);
+    if (name) {
+      main.appendChild(el('p', 'share-lead', COPY.myCollection));
+      main.appendChild(el('p', 'share-venue', name));
+    } else {
+      main.appendChild(el('p', 'share-venue', COPY.myCollection));
+    }
+    var count = Number.isInteger(collection.wine_count) && collection.wine_count >= 0 ? collection.wine_count : null;
+    if (count !== null) main.appendChild(el('p', 'share-meta', COPY.wines(count)));
+    card.appendChild(main);
+
+    var list = el('ul', 'share-picks');
+    var wines = Array.isArray(collection.wines) ? collection.wines : [];
+    wines.forEach(function (wine) {
+      var row = wine && typeof wine === 'object' ? collectionRow(wine) : null;
+      if (row) list.appendChild(row);
+    });
+    var drawn = list.childNodes.length;
+    if (drawn) card.appendChild(list);
+    if (count !== null && count > drawn) card.appendChild(el('p', 'share-meta', COPY.more(count - drawn)));
+    return card;
+  }
+
   /* ── Start ──────────────────────────────────────────────────────── */
 
   if (!stage || !button || !pageKind) return;
   var link = parsePath();
   if (!link) {
-    showLine(COPY.gone);
+    // A collection's page says the same for a path with no well-formed id as
+    // for any it may not show, with no button: there is no id to open.
+    if (pageKind === 'collection') showCollectionGeneric(null);
+    else showLine(COPY.gone);
     return;
   }
   load(link);

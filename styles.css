@@ -804,11 +804,12 @@ img { display: block; }
   .home-hero-logo { height: 88px; }
 }
 
-/* ── Share pages (/l/<id>, /s/<id>) ──────────────────────────────── */
+/* ── Share pages (/l/<id>, /s/<id>, /c/<id>) ─────────────────────── */
 
-/* The card a shared log or a scan's top picks shows on the olive hero: the
-   app's card in plain CSS (glug-app, docs/architecture/SHARE_LINKS_PLAN.md
-   section 10.3). The values here repeat the app's tokens (src/index.css,
+/* The card a shared log, a scan's top picks or a collection shows on the
+   olive hero: the app's card in plain CSS (glug-app,
+   docs/architecture/SHARE_LINKS_PLAN.md section 10.3 and "Collection
+   links"). The values here repeat the app's tokens (src/index.css,
    VerdictChip.tsx, RareBadge.tsx, WineColorDot.tsx, MatchPill.tsx): bordeaux
    for the match percent and nothing else, antique gold for Rare and nothing
    else, the four wine-colour dots. They are Sadhana's; if the app's change,
@@ -1096,6 +1097,21 @@ img { display: block; }
   font-weight: 600;
   overflow-wrap: anywhere;
 }
+
+/* A collection's wine colour: the app's WineColorDot, a 7 px dot before the
+   name, sitting on the baseline. Decoration; the word is read out instead. */
+.share-color-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 9999px;
+}
+
+.share-color-red    { background: var(--wine-red); }
+.share-color-white  { background: var(--wine-white); }
+.share-color-rose   { background: var(--wine-rose); }
+.share-color-orange { background: var(--wine-orange); }
 
 /* The match percent: an outlined bordeaux pill, the number alone. */
 .share-match {
