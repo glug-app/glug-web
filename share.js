@@ -238,10 +238,10 @@
     person.appendChild(el('span', 'share-name', name || COPY.unknownName));
     head.appendChild(person);
     var logo = el('img', 'share-card-logo');
-    logo.src = '/assets/glug-logo-green.png';
+    logo.src = '/assets/glug-logo-hand-green.png';
     logo.alt = 'glug';
-    logo.width = 956;
-    logo.height = 711;
+    logo.width = 320;
+    logo.height = 216;
     head.appendChild(logo);
     return head;
   }

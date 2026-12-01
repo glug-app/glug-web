@@ -1046,6 +1046,9 @@ img { display: block; }
   color: var(--sage);
 }
 
+/* A collection's count, under its name on the left, as in the app. */
+.share-main .share-meta { margin-left: 0; }
+
 /* The scan card: the venue under "My top picks at", then up to three rows. */
 .share-venue {
   font-size: 22px;
