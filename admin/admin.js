@@ -2741,7 +2741,7 @@ function viewScans(m) {
     card('Quality',
       tiles([
         { label: 'Menu rows', value: int(q.totalRows) },
-        { label: 'Resolved', value: pct(q.resolvedPct), sub: 'A catalog match or a tappable estimate' },
+        { label: 'Resolved', value: pct(q.resolvedPct), sub: 'A catalog match or a borrowed estimate' },
         { label: 'No match', value: pct(q.noMatchPct) },
       ]),
       grid(2,
@@ -2761,8 +2761,8 @@ function viewScans(m) {
       columns: [
         { key: 'colour', label: 'Color' },
         { key: 'catalog', label: 'Catalog', num: true, fmt: int },
-        { key: 'borrowed', label: 'Tappable', num: true, fmt: int },
-        { key: 'thin', label: 'Thin', num: true, fmt: int },
+        { key: 'borrowed', label: 'Borrowed', num: true, fmt: int },
+        { key: 'thin', label: 'Not borrowed', num: true, fmt: int },
         { key: 'incomplete', label: 'Incomplete', num: true, fmt: int },
         { key: 'noMatch', label: 'No match', num: true, fmt: int },
         { key: 'nonWine', label: 'Not wine', num: true, fmt: int },
