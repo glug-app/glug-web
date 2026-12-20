@@ -17,3 +17,5 @@ The static site at https://www.glug-wine.com: plain HTML, CSS and a little JS, w
 ## D5: the debug key stays out of assetlinks.json
 
 The debug signing key stays out of `.well-known/assetlinks.json` (D5 in glug-app's `docs/architecture/SHARE_LINKS_PLAN.md`: the file is public, so a listed debug key would let anyone holding that keystore claim the links). A debug build therefore does not verify the domain (the Pixel reports 1024). On a Pixel walk with a debug build, approve it by hand after each install with `~/Library/Android/sdk/platform-tools/adb shell pm set-app-links --package com.glug.app 2 www.glug-wine.com`; `pm get-app-links com.glug.app` then shows the domain as approved.
+
+The file lists the three Play app signing key fingerprints and, since 20 Dec 2026, the local release upload key (`E0:1E:AD:E9…`, the certificate in glug-app's `android/app/release/app-release.aab`), so a release build signed on this Mac opens App Links as a Play build does. Only the debug key is left out.
