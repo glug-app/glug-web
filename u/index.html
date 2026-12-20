@@ -26,15 +26,7 @@
     </div>
   </main>
 
-  <script>
-    // The deep link is only filled in when the path ends in a UUID; otherwise the button stays hidden.
-    // No automatic redirect to glug:// — Safari shows an error dialog when the app is not installed.
-    const match = location.pathname.match(/^\/u\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i);
-    if (match) {
-      const button = document.getElementById('open-in-glug');
-      button.href = 'glug://u/' + match[1].toLowerCase();
-      button.hidden = false;
-    }
-  </script>
+  <!-- Fills in the Open in Glug button for a well-formed id. -->
+  <script src="/u.js"></script>
 </body>
 </html>
