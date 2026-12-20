@@ -1768,7 +1768,7 @@ function viewOverview(m) {
   const s = m.sheet;
   const days = s.trends.days;
   return [
-    intro(`The figures of the glug dashboard sheet. It counts profiles, and a person is active on a day they log a wine, save a menu scan or scan a bottle.${scopeNote(m)}`),
+    intro(`The figures of the glug dashboard sheet. It counts profiles, and a person is active on a day they did something in Glug: a glug, a scan, a like, a comment, a follow, a want to try or a collection add.${scopeNote(m)}`),
     card('Totals', tiles(s.overview.tiles.map(overviewTile))),
     card('Daily trends', grid(2,
       chartCard({
@@ -1939,7 +1939,7 @@ function viewEngagement(m) {
     : [{ label: 'Active by activity', value: (d) => d.activeByActivity, style: 1 }];
 
   return [
-    intro(`By events, a user is active on a day the app was open. By activity, on a day they wrote something: a log, a scan, a like, a comment, a follow, a want to try or a list item.${scopeNote(m)}`),
+    intro(`By events, a user is active on a day the app was open. By activity, on a day they did something in Glug: a glug, a scan, a like, a comment, a follow, a want to try or a collection add.${scopeNote(m)}`),
     card(`Active users, as of ${dayYear(m.admin.scope.asOf)}`,
       staticTable(['', 'DAU', 'WAU', 'MAU', 'DAU / MAU'], [eventsRow, activityRow]),
       chartCard({
@@ -3020,14 +3020,14 @@ function viewTesters(m) {
   if (!Array.isArray(m.people)) {
     const rows = m.sheet.testers;
     return [
-      intro(`The ${int(rows.length)} people active most recently, from the sheet. Last active counts logs and scans.${scopeNote(m)}`),
+      intro(`The ${int(rows.length)} people active most recently, from the sheet. Last active is the last day they did something in Glug: a glug, a scan, a like, a comment, a follow, a want to try or a collection add.${scopeNote(m)}`),
       card(null, testersTable(rows, false), note('This answer has no app versions or taste sentences.')),
     ];
   }
   // the server leaves the test accounts out unless they are counted; this keeps to the answer's own scope
   const rows = m.people.filter((p) => p !== null && typeof p === 'object' && (m.admin.scope.includeTest === true || p.isTest !== true));
   return [
-    intro(`Everyone with a profile, ${plural(rows.length, 'person', 'people')}, the most recently seen first. Last active counts logs and scans. Tap a row for the history of that person's taste sentence.${scopeNote(m)}`),
+    intro(`Everyone with a profile, ${plural(rows.length, 'person', 'people')}, the most recently seen first. Last active is the last day they did something in Glug: a glug, a scan, a like, a comment, a follow, a want to try or a collection add. Tap a row for the history of that person's taste sentence.${scopeNote(m)}`),
     card(null, testersTable(rows, true),
       note("Platform, Version and Last seen in app come from each person's newest app event, whatever the Builds choice. Sentence changes counts the changes made since recording began, with a Feed card or without, and leaves out the starting point and the reconstructed sentences.")),
   ];
