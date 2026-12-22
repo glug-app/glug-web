@@ -62,7 +62,7 @@
     rare: 'Rare',
     rated: 'Rated ',
     percentMatch: ' percent match',
-    privateLog: 'This log is private',
+    privateLog: 'This glug is private',
     privateScan: 'These picks are private',
     sharedCollection: 'Someone shared a Glug collection with you.',
     gone: 'This is no longer available.',
