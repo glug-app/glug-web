@@ -933,6 +933,148 @@ button { font: inherit; }
   .field-label { padding-top: 0.0625rem; }
 }
 
+/* A report marked illegal imagery: the one filled chip on the page */
+.report.is-illegal { border-color: rgba(138, 45, 31, 0.45); }
+
+.chip-illegal { border-color: var(--alert); background: var(--alert); color: var(--bone); }
+
+.report-buttons { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+
+.report-toggle { gap: 0.625rem; }
+
+.report-toggle[aria-expanded='true'] .row-mark { transform: translateY(-0.125rem) rotate(45deg); }
+
+.report-toggle .row-mark { transform: translateY(0.0625rem) rotate(-45deg); }
+
+/* The opened report: evidence, takedowns, the Close form */
+.report-more {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  padding-top: 0.875rem;
+  border-top: 1px solid var(--hairline);
+}
+
+.report-part { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
+
+.report-part > .sub-title { margin-bottom: 0; }
+
+.mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.8125rem; overflow-wrap: anywhere; }
+
+.evidence-photo { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; }
+
+/* A drawn photo is a square canvas (admin.js paint): its pixels match the screen, CSS sets its size */
+.evidence-img {
+  display: block;
+  width: min(100%, 16rem);
+  height: auto;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--sand-warm);
+}
+
+/* An action row, and the confirm each button opens under it */
+.actions { display: flex; flex-direction: column; gap: 0.625rem; min-width: 0; }
+
+.action-row { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+
+.action-row .btn[aria-expanded='true'] { border-color: var(--vine-olive); background: var(--sand-warm); }
+
+.confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  max-width: 36rem;
+  padding: 0.875rem;
+  border: 1px solid var(--dust);
+  border-radius: 10px;
+  background: var(--bone);
+}
+
+.confirm-ask { margin: 0; }
+
+.note-input { min-height: 3.75rem; resize: vertical; }
+
+.btn-danger { border-color: var(--alert); background: var(--alert); color: var(--bone); }
+
+.btn-danger:hover,
+.btn-danger:disabled:hover { border-color: var(--ink); background: var(--ink); }
+
+/* Closing a report, and the illegal-imagery steps beside its box */
+.close-form .field { max-width: 36rem; }
+
+.illegal {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-width: 48rem;
+  padding: 0.75rem 0.875rem;
+  border-left: 2px solid var(--alert);
+  border-radius: 0 8px 8px 0;
+  background: var(--bone);
+}
+
+.pick.illegal-pick { align-items: flex-start; font-weight: 500; }
+
+.pick.illegal-pick input { margin-top: 0.1875rem; accent-color: var(--alert); }
+
+.illegal-link { margin: 0; font-size: 0.875rem; overflow-wrap: anywhere; }
+
+.illegal-steps { display: flex; flex-direction: column; gap: 0.375rem; color: var(--ink); font-size: 0.8125rem; }
+
+.illegal-steps p { margin: 0; }
+
+.illegal-head { font-weight: 600; }
+
+.illegal-steps ol { display: grid; gap: 0.375rem; margin: 0; padding-left: 1.25rem; }
+
+.illegal-steps a,
+.illegal-link a { color: var(--vine-olive); overflow-wrap: anywhere; }
+
+.illegal-steps code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.75rem; overflow-wrap: anywhere; }
+
+/* New profile photos */
+.avatars {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr));
+  gap: 1rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.avatar { display: grid; grid-template-columns: 6rem minmax(0, 1fr); gap: 0.75rem; align-items: start; min-width: 0; }
+
+.avatar-img {
+  display: block;
+  width: 6rem;
+  height: 6rem;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--sand-warm);
+}
+
+.avatar-failed {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  padding: 0.375rem;
+  font-size: 0.75rem;
+  line-height: 1.25;
+  text-align: center;
+}
+
+.avatar-text { display: flex; flex-direction: column; gap: 0.375rem; min-width: 0; }
+
+.avatar-name { margin: 0; font-weight: 500; overflow-wrap: anywhere; }
+
+.avatar-when { margin: 0; color: var(--sage); font-size: 0.8125rem; }
+
+/* The account delete in an opened Testers row */
+.person-actions { margin-top: 0.875rem; }
+
 /* ── Events ──────────────────────────────────────────────────────── */
 
 .events-live { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; }

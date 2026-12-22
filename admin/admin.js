@@ -61,6 +61,10 @@ const state = {
   reportsError: null,
   reportsNotice: null,
   reportsFilter: 'open',
+  reportsOpen: new Set(), // the ids of the reports opened to their evidence and actions
+  avatars: null, // the `avatars` answer: the new profile photos, under Reports
+  avatarsBusy: false,
+  avatarsError: null,
   events: eventsChoices(), // the Events view's mode and filters, kept while signed in
   view: DEFAULT_VIEW,
   ranges: new Map(), // chart id -> '7' | '30' | '90' | 'all', kept across refreshes
@@ -68,6 +72,7 @@ const state = {
 };
 let metricsSeq = 0;
 let reportsSeq = 0;
+let avatarsSeq = 0;
 
 let root = null;
 let sb = null; // the supabase-js client (none in fixture mode)
@@ -297,7 +302,7 @@ async function fixtureCall(body) {
       const filter = body.filter ?? 'open';
       return {
         filter,
-        reports: copy(filter === 'all' ? all : open),
+        reports: (filter === 'all' ? all : open).map(fixtureReportOut),
         truncated: fixture.reports.truncated === true,
         open_count: open.length,
         overdue_count: open.filter((r) => r.overdue).length,
@@ -309,13 +314,139 @@ async function fixtureCall(body) {
       row.reviewed_at = body.reviewed ? new Date().toISOString() : null;
       row.reviewer_name = body.reviewed ? fixture.whoami.display_name : null;
       row.overdue = !body.reviewed && row.age_hours > 24;
-      return { report: copy(row) };
+      return { report: fixtureReportOut(row) };
     }
     case 'events':
       return fixtureEvents(body);
+    case 'takedown':
+      return fixtureTakedown(body);
+    case 'close_report':
+      return fixtureCloseReport(body);
+    case 'delete_account':
+      return fixtureDeleteAccount(body);
+    case 'avatars':
+      return fixtureAvatars(body);
     default:
       throw new ApiError(400, 'unknown_action');
   }
+}
+
+// The moderation actions (glug-app fix series S3) over fixture.json's `moderation` block:
+//   gone         "kind:target id" pairs a takedown answers 404 not_found for, from the start
+//   collections  the collection ids that exist (any other typed id is not found)
+//   objectStays  accounts whose remove_avatar clears the photo but keeps its file (object_removed false)
+//   refused      accounts delete_account refuses with 403 refused (an admin's, the caller's own)
+//   sweepFails   accounts whose delete answers swept: false
+//   photos       { user id: [removed, left] }, what delete_account's sweep answers
+// A report's `evidence_photo` (fixture only) is a path that each answer signs afresh as ?token=...,
+// as the function signs a two-minute link on every reports, review_report and close_report answer.
+// `avatars` rows carry a path and hours_ago instead of a url and changed_at.
+let fixtureMod = null;
+
+function fixtureModeration() {
+  if (!fixtureMod) {
+    const m = fixture.moderation ?? {};
+    fixtureMod = {
+      gone: new Set(m.gone ?? []),
+      collections: new Set(m.collections ?? []),
+      objectStays: new Set(m.objectStays ?? []),
+      refused: new Set(m.refused ?? []),
+      sweepFails: new Set(m.sweepFails ?? []),
+      photos: m.photos ?? {},
+      deleted: new Set(),
+    };
+  }
+  return fixtureMod;
+}
+
+function fixtureReportOut(row) {
+  const out = structuredClone(row);
+  delete out.evidence_photo;
+  out.evidence_photo_url = typeof row.evidence_photo === 'string' && row.evidence_purged !== true
+    ? `${row.evidence_photo.startsWith('/') ? location.origin : ''}${row.evidence_photo}?token=${crypto.randomUUID()}`
+    : null;
+  return out;
+}
+
+const fixtureNoteOk = (v) => v === undefined || v === null || (typeof v === 'string' && v.length <= NOTE_MAX);
+
+function fixtureUsers() {
+  const ids = new Set();
+  for (const p of fixture.people ?? []) if (typeof p?.userId === 'string') ids.add(p.userId);
+  for (const r of fixture.reports.reports) for (const k of ['user_id', 'author_id']) if (r.target_ids?.[k]) ids.add(r.target_ids[k]);
+  for (const a of fixture.avatars ?? []) ids.add(a.user_id);
+  return ids;
+}
+
+function fixtureTakedown(b) {
+  if (typeof b.kind !== 'string' || !TAKEDOWN_KINDS.includes(b.kind)) throw new ApiError(400, 'invalid_kind');
+  if (typeof b.target_id !== 'string' || !UUID_RE.test(b.target_id)) throw new ApiError(400, 'invalid_target_id');
+  if (b.report_id !== undefined && (typeof b.report_id !== 'string' || !UUID_RE.test(b.report_id))) throw new ApiError(400, 'invalid_report_id');
+  if (!fixtureNoteOk(b.note)) throw new ApiError(400, 'invalid_note');
+  if (b.kind === 'rename_collection' && !(typeof b.value === 'string' && b.value.trim().length >= 1 && b.value.trim().length <= NAME_MAX)) {
+    throw new ApiError(400, 'invalid_value');
+  }
+  const mod = fixtureModeration();
+  const reports = fixture.reports.reports;
+  const person = () => fixtureUsers().has(b.target_id) && !mod.deleted.has(b.target_id);
+  const exists = {
+    delete_comment: () => reports.some((r) => r.target_ids?.comment_id === b.target_id),
+    clear_log_text: () => reports.some((r) => r.target_ids?.log_id === b.target_id),
+    rename_collection: () => mod.collections.has(b.target_id),
+    hide_collection: () => mod.collections.has(b.target_id),
+    remove_avatar: person,
+    reset_name: person,
+  }[b.kind];
+  const key = `${b.kind}:${b.target_id}`;
+  if (mod.gone.has(key) || !exists()) throw new ApiError(404, 'not_found');
+  // a deleted comment and a removed photo are gone after one takedown; the others can run again
+  if (b.kind === 'delete_comment' || b.kind === 'remove_avatar') mod.gone.add(key);
+  if (b.kind === 'remove_avatar') return { result: 'done', object_removed: !mod.objectStays.has(b.target_id) };
+  return { result: 'done' };
+}
+
+function fixtureCloseReport(b) {
+  if (typeof b.report_id !== 'string' || !UUID_RE.test(b.report_id)) throw new ApiError(400, 'invalid_report_id');
+  if (!fixtureNoteOk(b.note)) throw new ApiError(400, 'invalid_note');
+  if (b.illegal !== undefined && typeof b.illegal !== 'boolean') throw new ApiError(400, 'invalid_illegal');
+  const row = fixture.reports.reports.find((r) => r.id === b.report_id);
+  if (!row) throw new ApiError(404, 'report_not_found');
+  if (b.illegal === true) row.illegal_imagery = true;
+  row.reviewed_at = new Date().toISOString();
+  row.reviewer_name = fixture.whoami.display_name;
+  row.review_note = typeof b.note === 'string' && b.note.trim() ? b.note.trim() : null;
+  row.overdue = false;
+  return { report: fixtureReportOut(row) };
+}
+
+function fixtureDeleteAccount(b) {
+  if (typeof b.user_id !== 'string' || !UUID_RE.test(b.user_id)) throw new ApiError(400, 'invalid_user_id');
+  if (!fixtureNoteOk(b.note)) throw new ApiError(400, 'invalid_note');
+  const mod = fixtureModeration();
+  if (mod.refused.has(b.user_id)) throw new ApiError(403, 'refused');
+  if (mod.deleted.has(b.user_id) || !fixtureUsers().has(b.user_id)) throw new ApiError(404, 'not_found');
+  mod.deleted.add(b.user_id);
+  if (mod.sweepFails.has(b.user_id)) return { result: 'done', photos_removed: 0, photos_left: 0, swept: false };
+  const [removed, left] = Array.isArray(mod.photos[b.user_id]) ? mod.photos[b.user_id] : [0, 0];
+  return { result: 'done', photos_removed: removed, photos_left: left };
+}
+
+function fixtureAvatars(b) {
+  const days = b.days === undefined ? 30 : b.days;
+  if (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > 90) throw new ApiError(400, 'invalid_days');
+  const mod = fixtureModeration();
+  const now = Date.now();
+  const avatars = (fixture.avatars ?? [])
+    .filter((a) => a.hours_ago <= days * 24 && !mod.gone.has(`remove_avatar:${a.user_id}`) && !mod.deleted.has(a.user_id))
+    .sort((x, y) => x.hours_ago - y.hours_ago)
+    .map((a) => ({
+      user_id: a.user_id,
+      display_name: a.display_name,
+      url: `${a.path.startsWith('/') ? location.origin : ''}${a.path}`,
+      changed_at: new Date(now - a.hours_ago * 3600000).toISOString(),
+      is_test: a.is_test === true,
+    }));
+  return { days, avatars };
 }
 
 // The events action over fixture.events. `rows` are in the table at load; each
@@ -500,13 +631,15 @@ function endSession(message) {
 function resetData() {
   Object.assign(state, {
     metrics: null, metricsBuilds: null, metricsBusy: false, metricsError: null,
-    reports: null, reportsBusy: false, reportsError: null, reportsNotice: null,
+    reports: null, reportsBusy: false, reportsError: null, reportsNotice: null, reportsOpen: new Set(),
+    avatars: null, avatarsBusy: false, avatarsError: null,
     events: eventsChoices(),
   });
   Object.assign(pickers, { names: [], people: [], namesKey: '', peopleKey: '', known: new Map() });
   Object.assign(buildsData, { list: null, known: new Map(), drawn: '' });
   metricsSeq += 1;
   reportsSeq += 1;
+  avatarsSeq += 1;
 }
 
 /** A phone number as E.164. US numbers can be typed as they are; any other
@@ -728,6 +861,7 @@ async function loadReports() {
   try {
     const answer = await call({ action: 'reports', filter: state.reportsFilter });
     if (seq !== reportsSeq) return;
+    if (Array.isArray(answer?.reports)) answer.reports.forEach(keepReport);
     state.reports = answer;
   } catch (e) {
     if (e instanceof SignedOut || seq !== reportsSeq) return;
@@ -744,9 +878,37 @@ async function loadReports() {
   if (currentView().data === 'reports') renderView();
 }
 
+/** The profile photos set in the last 30 days, for the list under Reports. */
+async function loadAvatars() {
+  const seq = ++avatarsSeq;
+  const hadError = state.avatarsError !== null;
+  state.avatarsBusy = true;
+  state.avatarsError = null;
+  updateChrome();
+  if (hadError || !state.avatars) drawAvatars(); // a drawn list stays until the new one lands
+  try {
+    const answer = await call({ action: 'avatars', days: AVATAR_DAYS });
+    if (seq !== avatarsSeq) return;
+    state.avatars = answer;
+  } catch (e) {
+    if (e instanceof SignedOut || seq !== avatarsSeq) return;
+    if (e.status === 403) {
+      renderNotAdmin();
+      return;
+    }
+    state.avatarsError = e;
+  } finally {
+    if (seq === avatarsSeq) state.avatarsBusy = false;
+  }
+  if (!shell.main) return;
+  updateChrome();
+  drawAvatars();
+}
+
 function refresh() {
   loadMetrics();
   loadReports();
+  loadAvatars();
 }
 
 function toggleTest() {
@@ -760,6 +922,7 @@ function toggleTest() {
 function teardown() {
   destroyCharts();
   stopEvents();
+  releasePhotos();
   shell = {};
   clear(root);
 }
@@ -841,7 +1004,7 @@ function updateChrome() {
     : state.metricsBusy ? 'Loading data' : 'No data loaded';
   shell.switch.setAttribute('aria-checked', String(!state.includeTest));
   updateBuildsPicker();
-  shell.refresh.disabled = state.metricsBusy || state.reportsBusy;
+  shell.refresh.disabled = state.metricsBusy || state.reportsBusy || state.avatarsBusy;
 
   const open = state.reports?.open_count ?? m?.admin?.reports?.open ?? 0;
   const overdue = state.reports?.overdue_count ?? m?.admin?.reports?.overdue ?? 0;
@@ -866,7 +1029,9 @@ function renderView() {
   if (!shell.main) return;
   destroyCharts();
   stopEvents();
+  releasePhotos(); // the view is drawn again or left: its photos go with it
   shell.reportsSummary = null;
+  shell.avatars = null;
   const view = currentView();
   const body = [el('h1', { class: 'view-title' }, view.label)];
   if (view.data === 'metrics') {
@@ -1604,7 +1769,14 @@ function fillWeeks(rows, key, endWeek) {
 
 // ── Reports ─────────────────────────────────────────────────────────────────
 
-const REASONS = { spam: 'Spam', offensive: 'Offensive', harassment: 'Harassment', other: 'Other' };
+const REASONS = { spam: 'Spam', offensive: 'Offensive', harassment: 'Harassment', profile_photo: 'Profile photo', other: 'Other' };
+const TAKEDOWN_KINDS = ['delete_comment', 'remove_avatar', 'reset_name', 'rename_collection', 'hide_collection', 'clear_log_text'];
+const NOTE_MAX = 1000; // a takedown's, a delete's or a closing note, as admin-dashboard checks it
+const NAME_MAX = 40; // a collection's new name
+const AVATAR_DAYS = 30;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isId = (v) => typeof v === 'string' && UUID_RE.test(v);
+const CYBERTIPLINE = 'https://report.cybertip.org';
 
 function viewReports() {
   const r = state.reports;
@@ -1618,15 +1790,16 @@ function viewReports() {
   if (state.reportsError) out.push(problem(`The reports did not load (${errorText(state.reportsError)}).`, loadReports));
   if (!r) {
     if (!state.reportsError) out.push(loading());
-    return out;
+  } else {
+    shell.reportsSummary = el('p', { class: 'view-intro' });
+    writeReportsSummary();
+    out.push(shell.reportsSummary);
+    if (r.truncated) out.push(note('Only the newest 200 are shown. More reports match.'));
+    out.push(r.reports.length
+      ? el('div', { class: 'reports' }, r.reports.map(reportCard))
+      : empty(r.filter === 'open' ? 'No open reports.' : 'No reports yet.'));
   }
-  shell.reportsSummary = el('p', { class: 'view-intro' });
-  writeReportsSummary();
-  out.push(shell.reportsSummary);
-  if (r.truncated) out.push(note('Only the newest 200 are shown. More reports match.'));
-  out.push(r.reports.length
-    ? el('div', { class: 'reports' }, r.reports.map(reportCard))
-    : empty(r.filter === 'open' ? 'No open reports.' : 'No reports yet.'));
+  out.push(avatarsCard());
   return out;
 }
 
@@ -1637,6 +1810,13 @@ function writeReportsSummary() {
   if (r.overdue_count > 0) counts.push(`${int(r.overdue_count)} over 24 hours`);
   shell.reportsSummary.textContent =
     `${counts.join(', ')}. Showing ${r.filter === 'all' ? 'every report' : 'open reports'}, newest first.`;
+}
+
+/** A report as the page keeps it. Every answer that carries reports signs each evidence photo for
+ *  two minutes; the page drops those links at once and asks for a fresh one when a report opens. */
+function keepReport(r) {
+  if (r !== null && typeof r === 'object') delete r.evidence_photo_url;
+  return r;
 }
 
 function wineName(w) {
@@ -1674,30 +1854,556 @@ function targetField(t) {
   }
 }
 
+/** A report: what it names now, its reason and details, and a button that opens its evidence,
+ *  its takedowns and, while it is open, the Close form. A closed report keeps Mark open. */
 function reportCard(rep) {
   const reviewed = rep.reviewed_at !== null;
-  const action = el('button', { class: reviewed ? 'btn' : 'btn btn-primary', type: 'button' }, reviewed ? 'Mark open' : 'Mark reviewed');
-  const error = el('p', { class: 'form-msg is-error', role: 'alert', hidden: true });
   const status = reviewed
     ? rep.reviewer_name
       ? `Reviewed by ${rep.reviewer_name}, ${stamp(rep.reviewed_at)}`
       : `Reviewed ${stamp(rep.reviewed_at)}`
     : 'Open';
-  const node = el('article', { class: cls('card', 'report', rep.overdue && 'is-overdue') },
+  const more = el('div', { class: 'report-more', id: `report-more-${rep.id}`, hidden: true });
+  const toggle = el('button', { class: 'btn report-toggle', type: 'button', 'aria-expanded': 'false', 'aria-controls': more.id },
+    el('span', { class: 'row-mark', 'aria-hidden': 'true' }), 'Evidence and actions');
+  const reopen = reviewed && el('button', { class: 'btn', type: 'button' }, 'Mark open');
+  const error = el('p', { class: 'form-msg is-error', role: 'alert', hidden: true });
+  const node = el('article', { class: cls('card', 'report', rep.overdue && 'is-overdue', rep.illegal_imagery === true && 'is-illegal'), 'data-id': rep.id },
     el('div', { class: 'report-head' },
       el('h2', { class: 'report-reason' }, REASONS[rep.reason] ?? 'Other'),
       el('span', { class: 'report-age', title: stamp(rep.created_at) }, `Filed ${ageText(rep.age_hours)}`),
-      rep.overdue && el('span', { class: 'chip chip-alert' }, 'Over 24 hours')),
+      rep.overdue && el('span', { class: 'chip chip-alert' }, 'Over 24 hours'),
+      rep.illegal_imagery === true && el('span', { class: 'chip chip-illegal' }, 'Illegal imagery: preserved')),
     targetField(rep.target),
     field('Details', rep.details ? el('p', { class: 'details' }, rep.details) : el('span', { class: 'muted' }, 'None given')),
     field('Reporter', rep.reporter_name ?? NA),
-    el('div', { class: 'report-foot' }, el('p', { class: 'report-status' }, status), action),
-    error);
-  action.addEventListener('click', () => review(node, rep, !reviewed, action, error));
+    textOf(rep.review_note) && field('Closing note', el('p', { class: 'details' }, rep.review_note)),
+    el('div', { class: 'report-foot' },
+      el('p', { class: 'report-status' }, status),
+      el('div', { class: 'report-buttons' }, toggle, reopen)),
+    error,
+    more);
+  // Closed, nothing of it stays in the page: its evidence photo is released and was never linked.
+  const set = (open) => {
+    releasePhotos(more);
+    clear(more);
+    if (open) add(more, [reportMore(rep, node)]);
+    more.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+    if (open) state.reportsOpen.add(rep.id);
+    else state.reportsOpen.delete(rep.id);
+  };
+  toggle.addEventListener('click', () => set(more.hidden));
+  if (reopen) reopen.addEventListener('click', () => review(node, rep, false, reopen, error));
+  if (state.reportsOpen.has(rep.id)) set(true);
   return node;
 }
 
-/** review_report answers the authoritative row: the card is replaced with it. */
+function reportMore(rep, node) {
+  return [evidenceBlock(rep), takedownBlock(rep), rep.reviewed_at === null && closeForm(rep, node)];
+}
+
+// ── A report's evidence: what it named when it was filed ───────────────────
+
+const VISIBILITY = { public: 'Public', private: 'Private' };
+const shown = (v) => (typeof v === 'string' && v.trim() ? v : isNum(v) ? String(v) : null);
+
+function evidenceWine(w) {
+  return w !== null && typeof w === 'object' ? [w.producer, w.name, w.vintage].map(shown).filter(Boolean).join(' ') || NA : NA;
+}
+
+function evidenceBlock(rep) {
+  const ev = rep.evidence !== null && typeof rep.evidence === 'object' && !Array.isArray(rep.evidence) ? rep.evidence : null;
+  const part = (...children) => el('div', { class: 'report-part' }, subTitle('What was reported, as it was when the report was filed'), children);
+  if (rep.evidence_purged === true) return part(el('p', { class: 'muted' }, 'Evidence deleted after 90 days'));
+  if (!ev) return part(el('p', { class: 'muted' }, 'No copy was kept: the report was filed before Glug kept one.'));
+  switch (ev.kind) {
+    case 'comment':
+      return part(
+        field('Text', el('blockquote', { class: 'quote' }, shown(ev.body) ?? '')),
+        field('Author', shown(ev.author_name) ?? NA),
+        field('Wine', evidenceWine(ev.wine)));
+    case 'log': {
+      const place = [shown(ev.venue_name), shown(ev.venue_neighborhood)].filter(Boolean).join(', ');
+      const words = Array.isArray(ev.descriptors_other) ? ev.descriptors_other.map(shown).filter(Boolean) : [];
+      return part(
+        field('Owner', shown(ev.owner_name) ?? NA),
+        field('Wine', evidenceWine(ev.wine)),
+        field('Rating', shown(ev.rating) ?? NA),
+        field('Visibility', Object.hasOwn(VISIBILITY, ev.visibility) ? VISIBILITY[ev.visibility] : shown(ev.visibility) ?? NA),
+        field('Place', place || 'None'),
+        field('Tasting words', words.length > 0 ? words.join(', ') : 'None'));
+    }
+    case 'user':
+      return part(
+        field('Display name', shown(ev.display_name) ?? NA),
+        field('Profile', ev.is_public === true ? 'Public' : ev.is_public === false ? 'Private' : NA),
+        field('Photo', evidencePhoto(rep, ev)),
+        isId(rep.target_ids?.user_id) && field('Account id', el('span', { class: 'mono' }, rep.target_ids.user_id)));
+    default:
+      return part(el('p', { class: 'muted' }, 'The page does not know this kind of copy.'));
+  }
+}
+
+/** A report marked illegal imagery never loads its photo again (the first of the five steps). */
+function evidencePhoto(rep, ev) {
+  if (rep.illegal_imagery === true) return el('span', { class: 'muted' }, 'Preserved, and not shown here.');
+  if (typeof ev.avatar_path !== 'string' || ev.avatar_path === '') {
+    return el('span', { class: 'muted' }, 'No profile photo when the report was filed.');
+  }
+  const holder = el('div', { class: 'evidence-photo' });
+  showEvidencePhoto(rep, holder);
+  return holder;
+}
+
+/** Asks the server for a fresh two-minute link, fetches the photo with it and draws it in `holder`.
+ *  The link lives only in this call: never in the page, a link, a download name, the console or
+ *  storage. Closing the report releases the photo (see the photos section below). */
+async function showEvidencePhoto(rep, holder) {
+  const say = (text, retry) => {
+    if (!holder.isConnected && holder.firstChild) return; // the report was closed meanwhile
+    releasePhotos(holder);
+    clear(holder);
+    add(holder, [el('span', { class: 'muted' }, text),
+      retry && [' ', el('button', { class: 'link-btn', type: 'button', onclick: () => showEvidencePhoto(rep, holder) }, 'Try again')]]);
+  };
+  say('Loading the photo');
+  let url;
+  try {
+    url = await freshPhotoUrl(rep.id, rep.reviewed_at === null);
+  } catch (e) {
+    if (e instanceof SignedOut) return;
+    if (e.status === 403) {
+      renderNotAdmin();
+      return;
+    }
+    say(`The photo's link did not load (${errorText(e)}).`, true);
+    return;
+  }
+  if (!holder.isConnected) return;
+  if (!photoUrlOk(url)) {
+    say('The private copy of the photo is not ready yet.', true);
+    return;
+  }
+  const photo = newPhoto('evidence-img', 'The reported profile photo', holder);
+  let drawn;
+  try {
+    drawn = await loadPhoto(photo, url, EVIDENCE_BOX, false);
+  } catch {
+    if (photos.has(photo)) say('The photo did not load.', true);
+    return;
+  }
+  if (!drawn) return; // released: the report was closed meanwhile
+  if (!holder.isConnected) {
+    releasePhoto(photo);
+    return;
+  }
+  clear(holder);
+  holder.append(photo.canvas);
+}
+
+const photoAsks = new Map(); // filter -> the reports answer in flight, shared by the reports opened together
+
+/** The evidence photo's link from a fresh `reports` answer, which is then dropped. An open report is
+ *  in the "open" list (or in "all" if it was closed meanwhile); a closed one in "all" (the newest 200). */
+async function freshPhotoUrl(id, open) {
+  for (const filter of open ? ['open', 'all'] : ['all']) {
+    let ask = photoAsks.get(filter);
+    if (!ask) {
+      ask = call({ action: 'reports', filter });
+      photoAsks.set(filter, ask);
+      const done = () => {
+        if (photoAsks.get(filter) === ask) photoAsks.delete(filter);
+      };
+      ask.then(done, done);
+    }
+    const answer = await ask;
+    const row = Array.isArray(answer?.reports) ? answer.reports.find((r) => r?.id === id) : undefined;
+    if (row) return typeof row.evidence_photo_url === 'string' ? row.evidence_photo_url : null;
+  }
+  return null;
+}
+
+/** A photo link the page fetches: the Supabase project's, and in fixture mode this page's own too. */
+function photoUrlOk(url) {
+  if (typeof url !== 'string') return false;
+  try {
+    const u = new URL(url);
+    if (FIXTURE && u.origin === location.origin) return true;
+    return u.protocol === 'https:' && u.origin === new URL(SUPABASE_URL).origin;
+  } catch {
+    return false;
+  }
+}
+
+// ── Photos, fetched and drawn from memory ──────────────────────────────────
+//
+// /admin's CSP allows images from this site only (img-src 'self'), so no image on the page points
+// at Supabase. Each photo is fetched through connect-src, never kept in the browser's cache, sent
+// with no cookies and no referrer, and drawn on a canvas straight from the fetched bytes: no blob:
+// or data: link is made. A photo is released, its fetch stopped and its pixels cleared, when its
+// report closes, when its list is drawn again and when the list leaves the screen (another view,
+// a sign-out).
+
+const EVIDENCE_BOX = 256; // CSS pixels, the evidence photo's square (16rem): the whole photo inside it
+const AVATAR_BOX = 96; // CSS pixels, a listed photo's square (6rem): filled by the photo's middle
+const photos = new Set(); // every photo on the page, loading or drawn: { canvas, home, stop }
+const photoStarts = new WeakMap(); // a listed photo's canvas -> what starts its fetch
+let photoSight = null; // starts a listed photo's fetch when it nears the screen
+
+/** A photo's canvas, empty until loadPhoto draws on it. `home` is the node the photo belongs to
+ *  (an evidence photo joins the page only once drawn): releasePhotos(node) releases what node holds. */
+function newPhoto(className, label, home) {
+  const canvas = el('canvas', { class: className, role: 'img', 'aria-label': label, width: '0', height: '0' });
+  const photo = { canvas, home: home ?? canvas, stop: null };
+  photos.add(photo);
+  return photo;
+}
+
+/** Fetches the photo and draws it: true once drawn, false if it was released meanwhile. Throws when
+ *  the answer is not a photo (an error status, a refused fetch, bytes that do not decode). */
+async function loadPhoto(photo, url, box, fill) {
+  photo.stop?.abort();
+  const stop = new AbortController();
+  photo.stop = stop;
+  let bitmap;
+  try {
+    const res = await fetch(url, { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', mode: 'cors', signal: stop.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    bitmap = await createImageBitmap(await res.blob());
+  } catch (e) {
+    if (stop.signal.aborted) return false;
+    throw e;
+  } finally {
+    if (photo.stop === stop) photo.stop = null;
+  }
+  try {
+    if (stop.signal.aborted || !photos.has(photo)) return false;
+    paint(photo.canvas, bitmap, box, fill);
+    return true;
+  } finally {
+    bitmap.close();
+  }
+}
+
+/** Draws the bitmap on a square canvas `box` CSS pixels wide, at the screen's pixel density:
+ *  filled by the photo's middle (fill), or the whole photo centred inside it. */
+function paint(canvas, bitmap, box, fill) {
+  const side = Math.round(box * Math.min(Math.max(window.devicePixelRatio || 1, 1), 3));
+  const { width: w, height: h } = bitmap;
+  canvas.width = side;
+  canvas.height = side;
+  const g = canvas.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  if (fill) {
+    const s = Math.min(w, h);
+    g.drawImage(bitmap, (w - s) / 2, (h - s) / 2, s, s, 0, 0, side, side);
+  } else {
+    const k = side / Math.max(w, h);
+    g.drawImage(bitmap, 0, 0, w, h, (side - w * k) / 2, (side - h * k) / 2, w * k, h * k);
+  }
+}
+
+/** Stops a photo's fetch and clears its pixels. */
+function releasePhoto(photo) {
+  photo.stop?.abort();
+  photo.stop = null;
+  photoSight?.unobserve(photo.canvas);
+  photoStarts.delete(photo.canvas);
+  photo.canvas.width = 0;
+  photo.canvas.height = 0;
+  photos.delete(photo);
+}
+
+/** Releases every photo `node` holds, or with no node every photo on the page. */
+function releasePhotos(node) {
+  for (const photo of photos) if (!node || node.contains(photo.home)) releasePhoto(photo);
+}
+
+/** Starts a listed photo's fetch once it comes within 200 pixels of the screen. */
+function whenNear(photo, start) {
+  if (typeof IntersectionObserver !== 'function') {
+    start();
+    return;
+  }
+  photoSight ??= new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      photoSight.unobserve(entry.target);
+      const go = photoStarts.get(entry.target);
+      photoStarts.delete(entry.target);
+      go?.();
+    }
+  }, { rootMargin: '200px 0px' });
+  photoStarts.set(photo.canvas, start);
+  photoSight.observe(photo.canvas);
+}
+
+// ── Takedowns and the account delete, each asked first ─────────────────────
+
+/** The takedowns a report offers, from its target_ids: the comment, the glug, or the account
+ *  (a reported person, or a comment's author or a glug's owner). */
+function takedownBlock(rep) {
+  const ids = rep.target_ids !== null && typeof rep.target_ids === 'object' ? rep.target_ids : {};
+  const person = isId(ids.user_id);
+  const comment = !person && isId(ids.comment_id);
+  const glug = !person && !comment && isId(ids.log_id);
+  const about = person ? 'person' : comment ? 'comment' : glug ? 'log' : rep.evidence?.kind;
+  const account = person ? ids.user_id : isId(ids.author_id) ? ids.author_id : null;
+  const whose = about === 'comment' ? "the author's" : about === 'log' ? "the owner's" : 'the';
+  const specs = [];
+  if (comment) specs.push(takedownSpec('delete_comment', ids.comment_id, rep.id));
+  if (glug) specs.push(takedownSpec('clear_log_text', ids.log_id, rep.id));
+  if (account) specs.push(takedownSpec('remove_avatar', account, rep.id, whose), takedownSpec('reset_name', account, rep.id, whose));
+  if (person) {
+    specs.push(takedownSpec('rename_collection', null, rep.id), takedownSpec('hide_collection', null, rep.id));
+    const name = rep.target?.kind === 'user' ? textOf(rep.target.display_name) : null;
+    specs.push(deleteAccountSpec(ids.user_id, name));
+  }
+  return el('div', { class: 'report-part' }, subTitle('Take down'),
+    specs.length > 0 ? actionRow(specs) : el('p', { class: 'muted' }, 'Nothing this report names is left to take down.'));
+}
+
+/** What each takedown says before it runs and after it ran. */
+function takedownSpec(kind, target, reportId, whose = 'the') {
+  const base = { kind, send: (v) => ({ action: 'takedown', kind, target_id: v.target ?? target, report_id: reportId }) };
+  switch (kind) {
+    case 'delete_comment':
+      return { ...base, label: 'Delete the comment', ask: 'Delete this comment for everyone? Its likes and notifications go with it.', done: () => 'Comment deleted.' };
+    case 'clear_log_text':
+      return { ...base, label: "Clear the glug's text", ask: "Clear the glug's text? Its place goes: the restaurant's name and neighborhood.", done: () => "The glug's text is cleared." };
+    case 'remove_avatar':
+      return {
+        ...base,
+        label: `Remove ${whose} profile photo`,
+        ask: `Remove ${whose} profile photo? A report that names it keeps its private copy, then the photo is cleared and its file deleted.`,
+        done: (a) => (a.object_removed === false ? 'Photo cleared; delete again to remove the file.' : 'Photo removed.'),
+      };
+    case 'reset_name':
+      return { ...base, label: `Reset ${whose} display name`, ask: `Reset ${whose} display name? It becomes "Member".`, done: () => 'Display name reset.' };
+    case 'rename_collection':
+      return {
+        ...base,
+        label: 'Rename a collection',
+        ask: "Rename one of this person's collections. Type its id and the new name.",
+        fields: [{ key: 'target', label: 'Collection id', max: 36 }, { key: 'value', label: `New name, 1 to ${NAME_MAX} characters`, max: NAME_MAX }],
+        check: (v) => (!isId(v.target.trim()) ? "Type the collection's id." : v.value.trim().length < 1 || v.value.trim().length > NAME_MAX ? `The new name needs 1 to ${NAME_MAX} characters.` : null),
+        send: (v) => ({ action: 'takedown', kind, target_id: v.target.trim(), report_id: reportId, value: v.value.trim() }),
+        done: () => 'Collection renamed.',
+      };
+    case 'hide_collection':
+      return {
+        ...base,
+        label: 'Hide a collection',
+        ask: "Hide one of this person's collections: it becomes private. Type its id.",
+        fields: [{ key: 'target', label: 'Collection id', max: 36 }],
+        check: (v) => (!isId(v.target.trim()) ? "Type the collection's id." : null),
+        send: (v) => ({ action: 'takedown', kind, target_id: v.target.trim(), report_id: reportId }),
+        done: () => 'Collection hidden.',
+      };
+    default:
+      return null;
+  }
+}
+
+/** The account delete: the person's display name typed to confirm (DELETE for an account with none). */
+function deleteAccountSpec(userId, name) {
+  const word = name ?? 'DELETE';
+  return {
+    kind: 'delete_account',
+    label: 'Delete account',
+    ask: `Delete ${name ?? 'this account'}? Everything the app's own delete removes goes now, and the account's photos are swept. Reports about them stay. This cannot be undone.`,
+    fields: [{ key: 'typed', label: name ? `Type the display name, ${name}, to confirm` : 'Type DELETE to confirm', max: 200, match: word }],
+    send: () => ({ action: 'delete_account', user_id: userId }),
+    done: (a) => (a.swept === false
+      ? 'Account deleted. Its photos were not swept just now: the queued sweep and the hourly one remove them.'
+      : `Account deleted. Photos removed: ${int(a.photos_removed)}. Photos left: ${int(a.photos_left)}.`),
+  };
+}
+
+/** A row of action buttons, each opening its own confirm under the row (one at a time). */
+function actionRow(specs) {
+  const slot = el('div', { class: 'action-slot' });
+  const buttons = specs.map((spec) => {
+    const b = el('button', { class: 'btn', type: 'button', 'aria-expanded': 'false' }, spec.label);
+    b.addEventListener('click', () => {
+      const opening = b.getAttribute('aria-expanded') !== 'true';
+      for (const other of buttons) other.setAttribute('aria-expanded', 'false');
+      clear(slot);
+      if (!opening) return;
+      b.setAttribute('aria-expanded', 'true');
+      slot.append(confirmPanel(spec, () => {
+        b.setAttribute('aria-expanded', 'false');
+        clear(slot);
+        b.focus();
+      }));
+      slot.querySelector('input, textarea')?.focus();
+    });
+    return b;
+  });
+  return el('div', { class: 'actions' }, el('div', { class: 'action-row' }, buttons), slot);
+}
+
+const sameText = (a, b) => a.trim().normalize('NFC') === b.trim().normalize('NFC');
+
+/** The confirm: what the action does, any value it needs, an optional note, then the button that sends it. */
+function confirmPanel(spec, close) {
+  const msg = el('p', { class: 'form-msg', role: 'status', 'aria-live': 'polite' });
+  const inputs = (spec.fields ?? []).map((f) => ({
+    ...f,
+    node: el('input', { class: 'input', type: 'text', maxlength: f.max, autocomplete: 'off', spellcheck: 'false' }),
+  }));
+  const noteBox = el('textarea', { class: 'input note-input', maxlength: NOTE_MAX, rows: '2' });
+  const go = el('button', { class: 'btn btn-danger', type: 'button' }, spec.label);
+  const cancel = el('button', { class: 'btn', type: 'button', onclick: close }, 'Cancel');
+  const matched = () => inputs.every((f) => f.match === undefined || sameText(f.node.value, f.match));
+  for (const f of inputs) f.node.addEventListener('input', () => { go.disabled = !matched(); });
+  go.disabled = !matched();
+  go.addEventListener('click', async () => {
+    const values = Object.fromEntries(inputs.map((f) => [f.key, f.node.value]));
+    msg.classList.remove('is-error');
+    const wrong = spec.check?.(values);
+    if (wrong) {
+      msg.textContent = wrong;
+      msg.classList.add('is-error');
+      return;
+    }
+    const body = spec.send(values);
+    const typedNote = noteBox.value.trim();
+    if (typedNote) body.note = typedNote;
+    go.disabled = true;
+    cancel.disabled = true;
+    msg.textContent = 'Sending';
+    try {
+      msg.textContent = spec.done(await call(body));
+      cancel.textContent = 'Done';
+    } catch (e) {
+      if (e instanceof SignedOut) return;
+      if (e.status === 403 && e.code !== 'refused') {
+        renderNotAdmin();
+        return;
+      }
+      if (e.status === 404 && e.code === 'not_found') msg.textContent = 'Already gone.';
+      else if (e.status === 403) msg.textContent = 'Not allowed for this account.';
+      else {
+        msg.classList.add('is-error');
+        msg.textContent = e.status === 0 || e.status >= 500
+          ? `The server did not confirm it (${errorText(e)}). Check before you try again.`
+          : `That did not go through (${errorText(e)}).`;
+      }
+    } finally {
+      go.disabled = !matched();
+      cancel.disabled = false;
+    }
+  });
+  return el('div', { class: 'confirm', role: 'group', 'aria-label': spec.label },
+    el('p', { class: 'confirm-ask' }, spec.ask),
+    inputs.map((f) => el('label', { class: 'field' }, f.label, f.node)),
+    el('label', { class: 'field' }, 'Note', el('span', { class: 'hint' }, `Optional, at most ${int(NOTE_MAX)} characters.`), noteBox),
+    el('div', { class: 'action-row' }, go, cancel),
+    msg);
+}
+
+// ── Closing a report ───────────────────────────────────────────────────────
+
+// docs/claude/moderation.md in glug-app, "IF A REPORT MAY BE ILLEGAL IMAGERY", word for word.
+// A string is text, ['b', text] bold, ['c', text] code, ['a', url] a link.
+const ILLEGAL_HEAD = 'If a report may be illegal imagery (child sexual abuse material): read this first';
+const ILLEGAL_INTRO = 'This is an operating checklist for the two founders, not legal advice. When in doubt, stop after step 2 and call a lawyer before anything else.';
+const ILLEGAL_STEPS = [
+  [['b', 'Do not copy, download, screenshot, forward or show the image to anyone'], ", Glug's team included, and look at it no longer than it takes to decide. Do not ask the person who reported it for more. Do not tell the reported person."],
+  [['b', 'Preserve it.'], ' In /admin, open the report and close it with "Illegal imagery" ticked (admin-dashboard ', ['c', 'close_report'], ' with ', ['c', 'illegal: true'], ', which marks ', ['c', 'reports.illegal_imagery'], "). A report so marked is never purged (storage-hooks' hourly tick skips it), so its snapshot and the private copy of the photo (bucket report-evidence) stay. US law (18 U.S.C. § 2258A, as amended by the REPORT Act of 2024) asks a provider to keep what it reported for one year: do not delete the report, the evidence or the account's records by hand meanwhile."],
+  [['b', "Report it to NCMEC's CyberTipline"], ', as soon as reasonably possible: ', ['a', CYBERTIPLINE], " (or 1-800-843-5678). A provider in the US that learns of apparent child sexual abuse material on its service must report it there (18 U.S.C. § 2258A). Give what the report and its evidence say (the account's id, the display name, when the photo was set, when it was reported); note the CyberTipline report number in the report's note field in /admin."],
+  [['b', 'Then remove it from the app'], ': in /admin, take the profile photo down (', ['c', 'takedown'], ' kind ', ['c', 'remove_avatar'], ': the private evidence copy is made first, then the photo is cleared and deleted from the public bucket), and delete the account if it should go (', ['c', 'delete_account'], ', below). Removal comes after preservation, never before: the evidence copy is what was reported.'],
+  ['If the image arrived another way than a report (a founder saw it), file a report on the person from the app first so the evidence is taken, then follow steps 2 to 4.'],
+];
+
+function cyberTipLink() {
+  return el('a', { href: CYBERTIPLINE, target: '_blank', rel: 'noopener noreferrer' }, CYBERTIPLINE);
+}
+
+function illegalSteps() {
+  const part = (p) => {
+    if (typeof p === 'string') return p;
+    if (p[0] === 'b') return el('strong', {}, p[1]);
+    if (p[0] === 'c') return el('code', {}, p[1]);
+    return cyberTipLink();
+  };
+  return el('div', { class: 'illegal-steps' },
+    el('p', { class: 'illegal-head' }, ILLEGAL_HEAD),
+    el('p', {}, ILLEGAL_INTRO),
+    el('ol', {}, ILLEGAL_STEPS.map((step) => el('li', {}, step.map(part)))));
+}
+
+/** close_report with a note, after marking it illegal imagery when ticked; the answer is the closed report. */
+function closeForm(rep, node) {
+  const noteBox = el('textarea', { class: 'input note-input', maxlength: NOTE_MAX, rows: '2' });
+  const illegal = el('input', { type: 'checkbox' });
+  const go = el('button', { class: 'btn btn-primary', type: 'button' }, 'Close the report');
+  const msg = el('p', { class: 'form-msg is-error', role: 'alert', hidden: true });
+  go.addEventListener('click', () => closeReport(node, rep, noteBox.value, illegal.checked, go, msg));
+  return el('div', { class: 'report-part close-form', role: 'group', 'aria-label': 'Close the report' },
+    subTitle('Close the report'),
+    el('label', { class: 'field' }, 'Closing note',
+      el('span', { class: 'hint' }, `Optional, at most ${int(NOTE_MAX)} characters. For illegal imagery, the CyberTipline report number.`), noteBox),
+    el('div', { class: 'illegal' },
+      el('label', { class: 'pick illegal-pick' }, illegal, el('span', {}, 'Illegal imagery (preserve the evidence, report to NCMEC first)')),
+      el('p', { class: 'illegal-link' }, 'NCMEC CyberTipline: ', cyberTipLink()),
+      illegalSteps()),
+    el('div', { class: 'action-row' }, go),
+    msg);
+}
+
+async function closeReport(node, rep, noteText, illegal, button, msg) {
+  button.disabled = true;
+  button.textContent = 'Closing';
+  msg.hidden = true;
+  const body = { action: 'close_report', report_id: rep.id, illegal };
+  const typed = noteText.trim();
+  if (typed) body.note = typed;
+  try {
+    const { report } = await call(body);
+    replaceReport(node, rep, keepReport(report));
+  } catch (e) {
+    if (e instanceof SignedOut) return;
+    if (e.status === 403) {
+      renderNotAdmin();
+      return;
+    }
+    if (e.status === 0 || e.status === 404 || e.status >= 500) {
+      // the mark and the close can apply before an error, so reload the list
+      state.reportsNotice = `The server did not confirm that change (${errorText(e)}). The list has been reloaded.`;
+      loadReports();
+      return;
+    }
+    button.disabled = false;
+    button.textContent = 'Close the report';
+    msg.textContent = `That did not save (${errorText(e)}).`;
+    msg.hidden = false;
+  }
+}
+
+/** The answer's row replaces the page's copy and its card; the counts follow it. */
+function replaceReport(node, rep, report) {
+  const r = state.reports;
+  const i = r.reports.findIndex((x) => x.id === rep.id);
+  if (i >= 0) r.reports[i] = report;
+  if (rep.reviewed_at === null && report.reviewed_at !== null) {
+    r.open_count = Math.max(0, r.open_count - 1);
+    if (rep.overdue) r.overdue_count = Math.max(0, r.overdue_count - 1);
+  } else if (rep.reviewed_at !== null && report.reviewed_at === null) {
+    r.open_count += 1;
+    if (report.overdue) r.overdue_count += 1;
+  }
+  releasePhotos(node);
+  const fresh = reportCard(report);
+  node.replaceWith(fresh);
+  fresh.querySelector('.report-toggle')?.focus();
+  writeReportsSummary();
+  updateChrome();
+}
+
+/** review_report answers the authoritative row: the card is replaced with it. Only Mark open uses it now. */
 async function review(node, rep, reviewed, button, error) {
   const label = button.textContent;
   button.disabled = true;
@@ -1705,21 +2411,7 @@ async function review(node, rep, reviewed, button, error) {
   error.hidden = true;
   try {
     const { report } = await call({ action: 'review_report', report_id: rep.id, reviewed });
-    const r = state.reports;
-    const i = r.reports.findIndex((x) => x.id === rep.id);
-    if (i >= 0) r.reports[i] = report;
-    if (rep.reviewed_at === null && report.reviewed_at !== null) {
-      r.open_count = Math.max(0, r.open_count - 1);
-      if (rep.overdue) r.overdue_count = Math.max(0, r.overdue_count - 1);
-    } else if (rep.reviewed_at !== null && report.reviewed_at === null) {
-      r.open_count += 1;
-      if (report.overdue) r.overdue_count += 1;
-    }
-    const fresh = reportCard(report);
-    node.replaceWith(fresh);
-    fresh.querySelector('.report-foot .btn')?.focus();
-    writeReportsSummary();
-    updateChrome();
+    replaceReport(node, rep, keepReport(report));
   } catch (e) {
     if (e instanceof SignedOut) return;
     if (e.status === 403) {
@@ -1737,6 +2429,60 @@ async function review(node, rep, reviewed, button, error) {
     error.textContent = `That did not save (${errorText(e)}).`;
     error.hidden = false;
   }
+}
+
+// ── New profile photos ─────────────────────────────────────────────────────
+
+function avatarsCard() {
+  shell.avatars = el('div', { class: 'stack' });
+  drawAvatars();
+  return card('New profile photos', shell.avatars);
+}
+
+function drawAvatars() {
+  const holder = shell.avatars;
+  if (!holder) return;
+  releasePhotos(holder);
+  clear(holder);
+  const a = state.avatars;
+  if (state.avatarsError) holder.append(problem(`The new profile photos did not load (${errorText(state.avatarsError)}).`, loadAvatars));
+  if (!a) {
+    if (!state.avatarsError) holder.append(loading());
+    return;
+  }
+  const list = Array.isArray(a.avatars) ? a.avatars.filter((x) => x !== null && typeof x === 'object') : [];
+  holder.append(note(`The profile photos set in the last ${plural(a.days, 'day', 'days')} that are someone's photo now, newest first. A photo goes live as soon as it is set.`));
+  holder.append(list.length > 0 ? el('ul', { class: 'avatars' }, list.map(avatarItem)) : empty('No new profile photos.'));
+}
+
+function avatarItem(x) {
+  const pic = el('div', { class: 'avatar-pic' });
+  if (photoUrlOk(x.url)) showListedPhoto(pic, x.url);
+  else pic.append(el('span', { class: 'muted' }, NA));
+  const name = textOf(x.display_name);
+  return el('li', { class: 'avatar' }, pic,
+    el('div', { class: 'avatar-text' },
+      el('p', { class: 'avatar-name' }, name ?? 'No name', x.is_test === true && [' ', el('span', { class: 'chip' }, 'test account')]),
+      el('p', { class: 'avatar-when' }, `Set ${stamp(x.changed_at)}`),
+      isId(x.user_id) && actionRow([{ ...takedownSpec('remove_avatar', x.user_id, undefined), label: 'Remove photo' }])));
+}
+
+/** A listed photo, drawn once it nears the screen. If it does not load, its square says so. */
+function showListedPhoto(pic, url) {
+  releasePhotos(pic);
+  clear(pic);
+  const photo = newPhoto('avatar-img', 'Profile photo');
+  pic.append(photo.canvas);
+  whenNear(photo, () => {
+    loadPhoto(photo, url, AVATAR_BOX, true).catch(() => {
+      if (!photos.has(photo)) return;
+      releasePhoto(photo);
+      clear(pic);
+      pic.append(el('div', { class: 'avatar-img avatar-failed' },
+        el('span', { class: 'muted' }, 'The photo did not load.'), ' ',
+        el('button', { class: 'link-btn', type: 'button', onclick: () => showListedPhoto(pic, url) }, 'Try again')));
+    });
+  });
 }
 
 // ── Overview ────────────────────────────────────────────────────────────────
@@ -3027,7 +3773,7 @@ function viewTesters(m) {
   // the server leaves the test accounts out unless they are counted; this keeps to the answer's own scope
   const rows = m.people.filter((p) => p !== null && typeof p === 'object' && (m.admin.scope.includeTest === true || p.isTest !== true));
   return [
-    intro(`Everyone with a profile, ${plural(rows.length, 'person', 'people')}, the most recently seen first. Last active is the last day they did something in Glug: a glug, a scan, a like, a comment, a follow, a want to try or a collection add. Tap a row for the history of that person's taste sentence.${scopeNote(m)}`),
+    intro(`Everyone with a profile, ${plural(rows.length, 'person', 'people')}, the most recently seen first. Last active is the last day they did something in Glug: a glug, a scan, a like, a comment, a follow, a want to try or a collection add. Tap a row for the history of that person's taste sentence. The opened row also has Delete account.${scopeNote(m)}`),
     card(null, testersTable(rows, true),
       note("Platform, Version and Last seen in app come from each person's newest app event, whatever the Builds choice. Sentence changes counts the changes made since recording began, with a Feed card or without, and leaves out the starting point and the reconstructed sentences.")),
   ];
@@ -3093,9 +3839,17 @@ function testersTable(rows, full) {
     searchLabel: 'Search testers',
     emptyText: 'No testers yet.',
     columns,
-    detail: full && sentenceHistory,
+    detail: full && personDetail,
     rowKey: full && ((p) => p.userId),
   });
+}
+
+/** The opened row: the sentence history, then the account delete (the By email route, moderation). */
+function personDetail(p) {
+  return [
+    sentenceHistory(p),
+    isId(p.userId) && el('div', { class: 'person-actions' }, actionRow([deleteAccountSpec(p.userId, nameOf(p))])),
+  ];
 }
 
 /** The opened row: every sentence the person has held, newest first (the server sends them
