@@ -334,7 +334,8 @@ async function fixtureCall(body) {
 // The moderation actions (glug-app fix series S3) over fixture.json's `moderation` block:
 //   gone         "kind:target id" pairs a takedown answers 404 not_found for, from the start
 //   collections  the collection ids that exist (any other typed id is not found)
-//   objectStays  accounts whose remove_avatar clears the photo but keeps its file (object_removed false)
+//   objectStays  accounts whose first remove_avatar clears the photo but keeps its file (object_removed false,
+//                queued true); a second one deletes the file (object_removed true)
 //   refused      accounts delete_account refuses with 403 refused (an admin's, the caller's own)
 //   sweepFails   accounts whose delete answers swept: false
 //   photos       { user id: [removed, left] }, what delete_account's sweep answers
@@ -398,10 +399,15 @@ function fixtureTakedown(b) {
     reset_name: person,
   }[b.kind];
   const key = `${b.kind}:${b.target_id}`;
+  // a second remove_avatar on a cleared photo whose file stayed deletes the queued file (admin-dashboard v18)
+  if (b.kind === 'remove_avatar' && mod.gone.has(key) && mod.objectStays.has(b.target_id)) {
+    mod.objectStays.delete(b.target_id);
+    return { result: 'done', object_removed: true };
+  }
   if (mod.gone.has(key) || !exists()) throw new ApiError(404, 'not_found');
   // a deleted comment and a removed photo are gone after one takedown; the others can run again
   if (b.kind === 'delete_comment' || b.kind === 'remove_avatar') mod.gone.add(key);
-  if (b.kind === 'remove_avatar') return { result: 'done', object_removed: !mod.objectStays.has(b.target_id) };
+  if (b.kind === 'remove_avatar') return mod.objectStays.has(b.target_id) ? { result: 'done', object_removed: false, queued: true } : { result: 'done', object_removed: true };
   return { result: 'done' };
 }
 
@@ -2177,7 +2183,7 @@ function takedownSpec(kind, target, reportId, whose = 'the') {
         ...base,
         label: `Remove ${whose} profile photo`,
         ask: `Remove ${whose} profile photo? A report that names it keeps its private copy, then the photo is cleared and its file deleted.`,
-        done: (a) => (a.object_removed === false ? 'Photo cleared; delete again to remove the file.' : 'Photo removed.'),
+        done: (a) => (a.object_removed === false ? 'Photo cleared. Its file is queued and will be deleted within the hour. Press Remove again to try now.' : 'Photo removed.'),
       };
     case 'reset_name':
       return { ...base, label: `Reset ${whose} display name`, ask: `Reset ${whose} display name? It becomes "Member".`, done: () => 'Display name reset.' };
@@ -2314,7 +2320,7 @@ const ILLEGAL_STEPS = [
   [['b', 'Do not copy, download, screenshot, forward or show the image to anyone'], ", Glug's team included, and look at it no longer than it takes to decide. Do not ask the person who reported it for more. Do not tell the reported person."],
   [['b', 'Preserve it.'], ' In /admin, open the report and close it with "Illegal imagery" ticked (admin-dashboard ', ['c', 'close_report'], ' with ', ['c', 'illegal: true'], ', which marks ', ['c', 'reports.illegal_imagery'], "). A report so marked is never purged (storage-hooks' hourly tick skips it), so its snapshot and the private copy of the photo (bucket report-evidence) stay. US law (18 U.S.C. § 2258A, as amended by the REPORT Act of 2024) asks a provider to keep what it reported for one year: do not delete the report, the evidence or the account's records by hand meanwhile."],
   [['b', "Report it to NCMEC's CyberTipline"], ', as soon as reasonably possible: ', ['a', CYBERTIPLINE], " (or 1-800-843-5678). A provider in the US that learns of apparent child sexual abuse material on its service must report it there (18 U.S.C. § 2258A). Give what the report and its evidence say (the account's id, the display name, when the photo was set, when it was reported); note the CyberTipline report number in the report's note field in /admin."],
-  [['b', 'Then remove it from the app'], ': in /admin, take the profile photo down (', ['c', 'takedown'], ' kind ', ['c', 'remove_avatar'], ': the private evidence copy is made first, then the photo is cleared and deleted from the public bucket), and delete the account if it should go (', ['c', 'delete_account'], ', below). Removal comes after preservation, never before: the evidence copy is what was reported.'],
+  [['b', 'Then remove it from the app'], ': in /admin, take the profile photo down (', ['c', 'takedown'], ' kind ', ['c', 'remove_avatar'], ": the private evidence copy is made first, then the photo is cleared and deleted from the public bucket; a file Storage will not delete at once stays queued and storage-hooks' hourly tick deletes it, or press Remove again), and delete the account if it should go (", ['c', 'delete_account'], ', below). Removal comes after preservation, never before: the evidence copy is what was reported.'],
   ['If the image arrived another way than a report (a founder saw it), file a report on the person from the app first so the evidence is taken, then follow steps 2 to 4.'],
 ];
 
