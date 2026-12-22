@@ -42,7 +42,7 @@ const VIEWS = [
   { id: 'restaurants', label: 'Restaurants', data: 'metrics', render: viewRestaurants },
   { id: 'scans', label: 'Scans', data: 'metrics', render: viewScans },
   { id: 'catalog', label: 'Catalog', data: 'metrics', render: viewCatalog },
-  { id: 'logging', label: 'Logging and taste', data: 'metrics', render: viewLogging },
+  { id: 'logging', label: 'Glugs and taste', data: 'metrics', render: viewLogging },
   { id: 'testers', label: 'Testers', data: 'metrics', render: viewTesters },
   { id: 'feedback', label: 'Feedback', data: null, render: viewFeedback },
 ];
@@ -950,7 +950,7 @@ function buildShell() {
   shell.buildsList = el('div', { class: 'builds-groups' });
   shell.buildsPanel = el('div', { class: 'builds-panel', id: 'builds-panel', hidden: true },
     shell.buildsQuick,
-    el('p', { class: 'hint' }, 'Applies to figures from app events: opens, sessions, screens, log sources and the Events view. Logs, scans and sign-ups count every build.'),
+    el('p', { class: 'hint' }, 'Applies to figures from app events: opens, sessions, screens, glug sources and the Events view. Glugs, scans and sign-ups count every build.'),
     shell.buildsList);
   shell.buildsMenu = el('div', { class: 'builds-menu' }, shell.builds, shell.buildsPanel); // the panel is a popover from its button
   const name = (typeof state.me?.display_name === 'string' && state.me.display_name.trim()) || 'Admin';
@@ -1477,7 +1477,7 @@ function dataTable({ id, columns, rows, search, searchLabel = 'Search', emptyTex
 
   const tools = search && el('div', { class: 'table-tools' },
     el('input', {
-      class: 'input input-search', type: 'search', placeholder: searchLabel, 'aria-label': searchLabel,
+      class: 'input input-search', type: 'search', name: `${id}-search`, placeholder: searchLabel, 'aria-label': searchLabel,
       value: st.query,
       oninput: (e) => {
         st.query = e.target.value;
@@ -1844,15 +1844,15 @@ function targetField(t) {
         `By ${t.author_name ?? NA}`,
         t.rating && `Rated ${t.rating}`,
         t.venue_name && `At ${t.venue_name}`,
-        t.visibility && (t.visibility === 'public' ? 'Public log' : 'Private log'),
+        t.visibility && (t.visibility === 'public' ? 'Public glug' : 'Private glug'),
       ].filter(Boolean).join(', ');
-      return field('Reported log', el('span', { class: 'target-main' }, wineName(t)), el('span', { class: 'target-meta' }, meta));
+      return field('Reported glug', el('span', { class: 'target-main' }, wineName(t)), el('span', { class: 'target-meta' }, meta));
     }
     case 'comment':
       return field('Reported comment',
         el('blockquote', { class: 'quote' }, t.body ?? ''),
         el('span', { class: 'target-meta' },
-          `By ${t.author_name ?? NA}${t.wine ? `, on a log of ${wineName(t.wine)}` : ''}`));
+          `By ${t.author_name ?? NA}${t.wine ? `, on a glug for ${wineName(t.wine)}` : ''}`));
     case 'deleted':
       return field('Reported item', el('span', { class: 'target-main' }, 'Deleted after the report was filed.'));
     default:
@@ -2257,9 +2257,9 @@ function confirmPanel(spec, close) {
   const msg = el('p', { class: 'form-msg', role: 'status', 'aria-live': 'polite' });
   const inputs = (spec.fields ?? []).map((f) => ({
     ...f,
-    node: el('input', { class: 'input', type: 'text', maxlength: f.max, autocomplete: 'off', spellcheck: 'false' }),
+    node: el('input', { class: 'input', type: 'text', name: f.key, maxlength: f.max, autocomplete: 'off', spellcheck: 'false' }),
   }));
-  const noteBox = el('textarea', { class: 'input note-input', maxlength: NOTE_MAX, rows: '2' });
+  const noteBox = el('textarea', { class: 'input note-input', name: 'note', maxlength: NOTE_MAX, rows: '2' });
   const go = el('button', { class: 'btn btn-danger', type: 'button' }, spec.label);
   const cancel = el('button', { class: 'btn', type: 'button', onclick: close }, 'Cancel');
   const matched = () => inputs.every((f) => f.match === undefined || sameText(f.node.value, f.match));
@@ -2343,7 +2343,7 @@ function illegalSteps() {
 
 /** close_report with a note, after marking it illegal imagery when ticked; the answer is the closed report. */
 function closeForm(rep, node) {
-  const noteBox = el('textarea', { class: 'input note-input', maxlength: NOTE_MAX, rows: '2' });
+  const noteBox = el('textarea', { class: 'input note-input', name: 'note', maxlength: NOTE_MAX, rows: '2' });
   const illegal = el('input', { type: 'checkbox' });
   const go = el('button', { class: 'btn btn-primary', type: 'button' }, 'Close the report');
   const msg = el('p', { class: 'form-msg is-error', role: 'alert', hidden: true });
@@ -2528,9 +2528,9 @@ function viewOverview(m) {
         series: [{ label: 'Active users', value: (d) => d.activeUsers }, { label: 'Sign-ups', value: (d) => d.signups }],
       }),
       chartCard({
-        id: 'overview-actions', title: 'Logs and scans per day', x: 'day', points: days,
+        id: 'overview-actions', title: 'Glugs and scans per day', x: 'day', points: days,
         series: [
-          { label: 'Logs', value: (d) => d.logs },
+          { label: 'Glugs', value: (d) => d.logs },
           { label: 'Menu scans', value: (d) => d.menuScans },
           { label: 'Bottle scans', value: (d) => d.bottleScans },
         ],
@@ -2543,7 +2543,7 @@ function viewOverview(m) {
 
 const ratio = (v) => (isNum(v) ? v.toFixed(2) : NA);
 const sentence = (text) => (text ? text.charAt(0).toUpperCase() + text.slice(1) : text);
-const BASIS_LABELS = { 'deleted-accounts': 'deleted accounts' };
+const BASIS_LABELS = { 'deleted-accounts': 'deleted accounts', logs: 'glugs' };
 
 const INVESTOR_FIGURES = [
   ['totalUsers', 'Total users', int],
@@ -2555,9 +2555,9 @@ const INVESTOR_FIGURES = [
   ['week1Retention', 'Week 1 retention', share],
   ['week4Retention', 'Week 4 retention', share],
   ['scansPerWau', 'Scans per weekly active user', ratio],
-  ['logsPerWau', 'Logs per weekly active user', ratio],
+  ['logsPerWau', 'Glugs per weekly active user', ratio],
   ['venuesReached', 'Venues reached', int],
-  ['restaurantLogShare', 'Logs with a venue', share],
+  ['restaurantLogShare', 'Glugs with a venue', share],
   ['accountsDeleted', 'Accounts deleted', int],
 ];
 
@@ -2639,7 +2639,7 @@ function viewGrowth(m) {
       ]),
       staticTable(['', 'Within 1 day', 'Within 7 days', 'Users who have', 'Median time to it'], [
         ['First scan', within(a.firstScan.within1Day), within(a.firstScan.within7Days), int(a.firstScan.users), hours(a.firstScan.medianHours)],
-        ['First log', within(a.firstLog.within1Day), within(a.firstLog.within7Days), int(a.firstLog.users), hours(a.firstLog.medianHours)],
+        ['First glug', within(a.firstLog.within1Day), within(a.firstLog.within7Days), int(a.firstLog.users), hours(a.firstLog.medianHours)],
       ]),
       note('Within 1 day counts only users who signed up at least a day ago, and within 7 days at least a week ago. The median leaves out users who have not done it yet.')),
     card('Funnel',
@@ -2665,9 +2665,9 @@ function viewGrowth(m) {
           { key: 'onboarded', label: 'Onboarded', num: true, fmt: int },
           { key: 'firstMenuScan', label: 'Menu scan', num: true, fmt: int },
           { key: 'firstBottleScan', label: 'Bottle scan', num: true, fmt: int },
-          { key: 'firstLog', label: 'First log', num: true, fmt: int },
-          { key: 'secondLog', label: 'Second log', num: true, fmt: int },
-          { key: 'thirdLog', label: 'Third log', num: true, fmt: int },
+          { key: 'firstLog', label: 'First glug', num: true, fmt: int },
+          { key: 'secondLog', label: 'Second glug', num: true, fmt: int },
+          { key: 'thirdLog', label: 'Third glug', num: true, fmt: int },
         ],
       })),
   ];
@@ -3429,25 +3429,25 @@ function viewRetention(m) {
 // ── Restaurants ─────────────────────────────────────────────────────────────
 
 function priceText(p) {
-  return p && p.count > 0 ? `${money(p.median)} (${plural(p.count, 'log', 'logs')})` : NA;
+  return p && p.count > 0 ? `${money(p.median)} (${plural(p.count, 'glug', 'glugs')})` : NA;
 }
 
 function viewRestaurants(m) {
   const r = m.admin.restaurants;
   const lfs = r.logsFromScan;
   return [
-    intro(`A venue is a Google place on a menu scan or a log. All figures are all time.${scopeNote(m)}`),
+    intro(`A venue is a Google place on a menu scan or a glug. All figures are all time.${scopeNote(m)}`),
     card('Reach', tiles([
       { label: 'Menu scans with a venue', value: share(r.menuScans.share), sub: `${int(r.menuScans.withVenue)} of ${int(r.menuScans.total)}` },
-      { label: 'Venues', value: int(r.uniqueVenues.total), sub: `${int(r.uniqueVenues.fromScans)} from scans, ${int(r.uniqueVenues.fromLogs)} from logs` },
+      { label: 'Venues', value: int(r.uniqueVenues.total), sub: `${int(r.uniqueVenues.fromScans)} from scans, ${int(r.uniqueVenues.fromLogs)} from glugs` },
       { label: 'Venues scanned more than once', value: int(r.venuesScannedMoreThanOnce) },
       { label: 'Venues scanned by two or more people', value: int(r.venuesScannedByMoreThanOneUser) },
-      { label: 'Logs with a venue', value: share(r.logs.share), sub: `${int(r.logs.withVenue)} of ${int(r.logs.total)}` },
+      { label: 'Glugs with a venue', value: share(r.logs.share), sub: `${int(r.logs.withVenue)} of ${int(r.logs.total)}` },
     ])),
     card('Median price paid',
       staticTable(['', 'Bottle', 'Glass'], [
         ['At a venue', priceText(r.paidPrice.atRestaurants.bottle), priceText(r.paidPrice.atRestaurants.glass)],
-        ['All logs', priceText(r.paidPrice.allLogs.bottle), priceText(r.paidPrice.allLogs.glass)],
+        ['All glugs', priceText(r.paidPrice.allLogs.bottle), priceText(r.paidPrice.allLogs.glass)],
       ])),
     card('Top venues',
       dataTable({
@@ -3461,15 +3461,15 @@ function viewRestaurants(m) {
           { key: 'neighbourhood', label: 'Neighborhood', wrap: true },
           { key: 'scans', label: 'Scans', num: true, fmt: int },
           { key: 'users', label: 'People', num: true, fmt: int },
-          { key: 'logs', label: 'Logs', num: true, fmt: int },
+          { key: 'logs', label: 'Glugs', num: true, fmt: int },
         ],
       }),
-      note('The top 20 by menu scans, then by logs.')),
-    card('Logs from a scan', lfs
+      note('The top 20 by menu scans, then by glugs.')),
+    card('Glugs from a scan', lfs
       ? tiles([
-        { label: 'Logs saved', value: int(lfs.loggedEvents) },
-        { label: 'From a scan', value: share(lfs.shareFromScan), sub: plural(lfs.fromScan, 'log', 'logs') },
-        { label: 'The top pick', value: share(lfs.shareTopPickOfScanLogs), sub: `${int(lfs.topPick)} of the logs from a scan` },
+        { label: 'Glugs saved', value: int(lfs.loggedEvents) },
+        { label: 'From a scan', value: share(lfs.shareFromScan), sub: plural(lfs.fromScan, 'glug', 'glugs') },
+        { label: 'The top pick', value: share(lfs.shareTopPickOfScanLogs), sub: `${int(lfs.topPick)} of the glugs from a scan` },
       ])
       : noEvents(m)),
   ];
@@ -3645,7 +3645,7 @@ function viewCatalog(m) {
 
 // ── Logging and taste ───────────────────────────────────────────────────────
 
-function countTable(id, rows, key, label, valueKey = 'count', valueLabel = 'Logs') {
+function countTable(id, rows, key, label, valueKey = 'count', valueLabel = 'Glugs') {
   return dataTable({
     id,
     rows,
@@ -3670,7 +3670,7 @@ function dimensionTable(dims) {
 function viewLogging(m) {
   const t = m.sheet.loggingTaste;
   return [
-    intro(`Every log, from the sheet.${scopeNote(m)}`),
+    intro(`Every glug, from the sheet.${scopeNote(m)}`),
     grid(3,
       card('Ratings', countTable('logging-rating', t.byRating, 'rating', 'Rating')),
       card('Colors', countTable('logging-colour', t.byColour, 'colour', 'Color')),
@@ -3681,7 +3681,7 @@ function viewLogging(m) {
       emptyText: 'No prices yet.',
       columns: [
         { key: 'unit', label: 'Per' },
-        { key: 'count', label: 'Logs', num: true, fmt: int },
+        { key: 'count', label: 'Glugs', num: true, fmt: int },
         { key: 'min', label: 'Least', num: true, fmt: money },
         { key: 'p25', label: '25th percentile', num: true, fmt: money },
         { key: 'median', label: 'Median', num: true, fmt: money },
@@ -3695,13 +3695,13 @@ function viewLogging(m) {
       card('Food pairings', countTable('logging-pairings', t.topFoodPairings, 'pairing', 'Pairing')),
       card('Food pairings, typed', countTable('logging-pairing-text', t.foodPairingFreeText, 'text', 'What they typed'))),
     grid(2,
-      card('Logs per person',
+      card('Glugs per person',
         tiles([
-          { label: 'People with logs', value: int(t.logsPerUser.usersWithLogs) },
-          { label: 'Median logs each', value: dec(t.logsPerUser.medianPerLogger, 1) },
+          { label: 'People with glugs', value: int(t.logsPerUser.usersWithLogs) },
+          { label: 'Median glugs each', value: dec(t.logsPerUser.medianPerLogger, 1) },
         ]),
-        countTable('logging-per-user', t.logsPerUser.bands, 'band', 'Logs', 'count', 'People')),
-      card('Where logs come from', kv([
+        countTable('logging-per-user', t.logsPerUser.bands, 'band', 'Glugs', 'count', 'People')),
+      card('Where glugs come from', kv([
         ['From a scan', int(t.logSource.fromScan)],
         ['From the catalog', int(t.logSource.fromCatalog)],
         ['Other', int(t.logSource.fromOther)],
@@ -3798,7 +3798,7 @@ function testersTable(rows, full) {
     { key: 'onboarded', label: 'Onboarded', fmt: (v) => (v ? 'Yes' : 'No'), value: (r) => (r.onboarded ? 1 : 0) },
     { key: 'menuScans', label: 'Menu scans', num: true, fmt: int },
     { key: 'bottleScans', label: 'Bottle scans', num: true, fmt: int },
-    { key: 'logs', label: 'Logs', num: true, fmt: int },
+    { key: 'logs', label: 'Glugs', num: true, fmt: int },
     { key: 'wantToTry', label: 'Want to try', num: true, fmt: int },
     { key: 'lastActive', label: 'Last active', fmt: day },
     { key: 'daysSinceActive', label: 'Days since', num: true, fmt: int },
