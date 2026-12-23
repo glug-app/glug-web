@@ -209,6 +209,14 @@ const stampZoneFormat = new Intl.DateTimeFormat('en-US', {
   timeZone: TZ, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
 });
 
+const dateYearFormat = new Intl.DateTimeFormat('en-US', { timeZone: TZ, month: 'short', day: 'numeric', year: 'numeric' });
+
+/** An ISO instant's New York date with its year: "Mar 23, 2027". */
+function dateYear(iso) {
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? dateYearFormat.format(t) : NA;
+}
+
 /** An ISO instant in New York time, the time zone of every date the server sends. */
 function stamp(iso, withZone = false) {
   const t = Date.parse(iso);
@@ -328,6 +336,8 @@ async function fixtureCall(body) {
       return fixtureTakedown(body);
     case 'close_report':
       return fixtureCloseReport(body);
+    case 'legal_hold':
+      return fixtureLegalHold(body);
     case 'delete_account':
       return fixtureDeleteAccount(body);
     case 'avatars':
@@ -368,11 +378,37 @@ function fixtureModeration() {
 
 function fixtureReportOut(row) {
   const out = structuredClone(row);
+  out.legal_hold_at = row.legal_hold_at ?? null;
+  out.evidence_kept_until = fixtureKeptUntil(row);
   delete out.evidence_photo;
   out.evidence_photo_url = typeof row.evidence_photo === 'string' && row.evidence_purged !== true
     ? `${row.evidence_photo.startsWith('/') ? location.origin : ''}${row.evidence_photo}?token=${crypto.randomUUID()}`
     : null;
   return out;
+}
+
+/** glug-app's evidenceKeptUntil (_shared/reportEvidence.ts): null while the report is open, held, purged or holds no
+ *  evidence; else its last close plus 90 days, or plus 13 calendar months (the day held to the month's end) for
+ *  illegal imagery. */
+function fixtureKeptUntil(row) {
+  if (row.reviewed_at === null || row.evidence_purged === true || !row.evidence || typeof row.legal_hold_at === 'string') return null;
+  const closed = new Date(Date.parse(row.reviewed_at));
+  if (!Number.isFinite(closed.getTime())) return null;
+  if (row.illegal_imagery !== true) return new Date(closed.getTime() + 90 * DAY_MS).toISOString();
+  const out = new Date(Date.UTC(closed.getUTCFullYear(), closed.getUTCMonth() + 13, 1, closed.getUTCHours(), closed.getUTCMinutes(),
+    closed.getUTCSeconds(), closed.getUTCMilliseconds()));
+  out.setUTCDate(Math.min(closed.getUTCDate(), new Date(Date.UTC(out.getUTCFullYear(), out.getUTCMonth() + 1, 0)).getUTCDate()));
+  return out.toISOString();
+}
+
+function fixtureLegalHold(b) {
+  if (typeof b.report_id !== 'string' || !UUID_RE.test(b.report_id)) throw new ApiError(400, 'invalid_report_id');
+  if (typeof b.hold !== 'boolean') throw new ApiError(400, 'invalid_hold');
+  if (!fixtureNoteOk(b.note)) throw new ApiError(400, 'invalid_note');
+  const row = fixture.reports.reports.find((r) => r.id === b.report_id);
+  if (!row) throw new ApiError(404, 'report_not_found');
+  row.legal_hold_at = b.hold ? row.legal_hold_at ?? new Date().toISOString() : null; // a hold set again keeps its first time, as admin_takedown does
+  return { report: fixtureReportOut(row) };
 }
 
 const fixtureNoteOk = (v) => v === undefined || v === null || (typeof v === 'string' && v.length <= NOTE_MAX);
@@ -1929,13 +1965,17 @@ function reportCard(rep) {
     if (saving === 'review') reopen.textContent = 'Saving';
   }
   const error = el('p', { class: 'form-msg is-error', role: 'alert', hidden: true });
+  const held = typeof rep.legal_hold_at === 'string';
+  const hold = actionRow([holdSpec(rep, () => node)], `hold:${rep.id}`); // every report, open or closed
   const node = el('article', { class: cls('card', 'report', rep.overdue && 'is-overdue', rep.illegal_imagery === true && 'is-illegal'), 'data-id': rep.id },
     el('div', { class: 'report-head' },
       el('h2', { class: 'report-reason' }, REASONS[rep.reason] ?? 'Other'),
       el('span', { class: 'report-age', title: stamp(rep.created_at) }, `Filed ${ageText(rep.age_hours)}`),
       rep.overdue && el('span', { class: 'chip chip-alert' }, 'Over 24 hours'),
-      rep.illegal_imagery === true && el('span', { class: 'chip chip-illegal' }, 'Illegal imagery: preserved'),
-      rep.from_test_account === true && el('span', { class: 'chip' }, 'Filed by a test account')),
+      // its evidence is kept 13 months after the last close (glug-app fix series p2): once deleted, it is no longer "preserved"
+      rep.illegal_imagery === true && el('span', { class: 'chip chip-illegal' }, rep.evidence_purged === true ? 'Illegal imagery' : 'Illegal imagery: preserved'),
+      rep.from_test_account === true && el('span', { class: 'chip' }, 'Filed by a test account'),
+      held && el('span', { class: 'chip chip-hold' }, `On legal hold since ${dateYear(rep.legal_hold_at)}`)),
     targetField(rep.target),
     field('Details', rep.details ? el('p', { class: 'details' }, rep.details) : el('span', { class: 'muted' }, 'None given')),
     field('Reporter', rep.reporter_name ?? NA),
@@ -1943,6 +1983,7 @@ function reportCard(rep) {
     el('div', { class: 'report-foot' },
       el('p', { class: 'report-status' }, status),
       el('div', { class: 'report-buttons' }, toggle, reopen)),
+    hold,
     error,
     more);
   // Closed, nothing of it stays in the page: its evidence photo is released and was never linked.
@@ -1980,18 +2021,25 @@ function evidenceWine(w) {
 function evidenceBlock(rep) {
   const ev = rep.evidence !== null && typeof rep.evidence === 'object' && !Array.isArray(rep.evidence) ? rep.evidence : null;
   const part = (...children) => el('div', { class: 'report-part' }, subTitle('What was reported, as it was when the report was filed'), children);
-  if (rep.evidence_purged === true) return part(el('p', { class: 'muted' }, 'Evidence deleted after 90 days'));
+  if (rep.evidence_purged === true) {
+    return part(el('p', { class: 'muted' }, rep.illegal_imagery === true ? 'Evidence deleted 13 months after the report was closed' : 'Evidence deleted after 90 days'));
+  }
   if (!ev) return part(el('p', { class: 'muted' }, 'No copy was kept: the report was filed before Glug kept one.'));
+  // how long the copy is kept: until a date once the report is closed, or for as long as a legal hold lasts
+  const kept = typeof rep.evidence_kept_until === 'string'
+    ? `Evidence kept until ${dateYear(rep.evidence_kept_until)}`
+    : typeof rep.legal_hold_at === 'string' ? 'Evidence kept while on legal hold' : null;
+  const shownPart = (...children) => part(kept && el('p', { class: 'muted evidence-kept' }, kept), children);
   switch (ev.kind) {
     case 'comment':
-      return part(
+      return shownPart(
         field('Text', el('blockquote', { class: 'quote' }, shown(ev.body) ?? '')),
         field('Author', shown(ev.author_name) ?? NA),
         field('Wine', evidenceWine(ev.wine)));
     case 'log': {
       const place = [shown(ev.venue_name), shown(ev.venue_neighborhood)].filter(Boolean).join(', ');
       const words = Array.isArray(ev.descriptors_other) ? ev.descriptors_other.map(shown).filter(Boolean) : [];
-      return part(
+      return shownPart(
         field('Owner', shown(ev.owner_name) ?? NA),
         field('Wine', evidenceWine(ev.wine)),
         field('Rating', shown(ev.rating) ?? NA),
@@ -2000,13 +2048,13 @@ function evidenceBlock(rep) {
         field('Tasting words', words.length > 0 ? words.join(', ') : 'None'));
     }
     case 'user':
-      return part(
+      return shownPart(
         field('Display name', shown(ev.display_name) ?? NA),
         field('Profile', ev.is_public === true ? 'Public' : ev.is_public === false ? 'Private' : NA),
         field('Photo', evidencePhoto(rep, ev)),
         isId(rep.target_ids?.user_id) && field('Account id', el('span', { class: 'mono' }, rep.target_ids.user_id)));
     default:
-      return part(el('p', { class: 'muted' }, 'The page does not know this kind of copy.'));
+      return shownPart(el('p', { class: 'muted' }, 'The page does not know this kind of copy.'));
   }
 }
 
@@ -2317,6 +2365,28 @@ function deleteAccountSpec(userId, name) {
   };
 }
 
+const HOLD_NOTE = 'Who asked, and their reference (for example the police department and case number)';
+const LIFT_ASK = 'Lift the legal hold? If this report was closed more than its keeping time ago (90 days, or 13 months for illegal imagery), its evidence will be deleted within the hour.';
+
+/** The legal hold (glug-app fix series prompt 2): law enforcement asked Glug to keep a report's evidence. Put on hold
+ *  or lifted, on any report, with an optional note; lifting asks first. The answer is the report, which replaces its
+ *  card (an open Close form keeps its draft, from state.drafts). */
+function holdSpec(rep, card) {
+  const held = typeof rep.legal_hold_at === 'string';
+  return {
+    kind: held ? 'lift_legal_hold' : 'legal_hold',
+    label: held ? 'Lift legal hold' : 'Put on legal hold',
+    ask: held ? LIFT_ASK : null,
+    noteLabel: HOLD_NOTE,
+    primary: !held, // putting on hold removes nothing
+    send: () => ({ action: 'legal_hold', report_id: rep.id, hold: !held }),
+    done: (a) => {
+      replaceReport(card(), keepReport(a?.report));
+      return '';
+    },
+  };
+}
+
 /** A row of action buttons, each opening its own confirm under the row (one at a time). `key` names the row: the
  *  confirm open in it is kept in state.confirms as it stands (what is typed, a send on its way) and put back into
  *  every redraw (the switch, Refresh, Open/All, a view change, the photos list drawn again) until it is closed
@@ -2383,7 +2453,7 @@ function confirmPanel(spec) {
     node: el('input', { class: 'input', type: 'text', name: f.key, maxlength: f.max, autocomplete: 'off', spellcheck: 'false' }),
   }));
   const noteBox = el('textarea', { class: 'input note-input', name: 'note', maxlength: NOTE_MAX, rows: '2' });
-  const go = el('button', { class: 'btn btn-danger', type: 'button' }, spec.label);
+  const go = el('button', { class: spec.primary ? 'btn btn-primary' : 'btn btn-danger', type: 'button' }, spec.label);
   const cancel = el('button', { class: 'btn', type: 'button', onclick: () => panel.close() }, 'Cancel');
   const matched = () => inputs.every((f) => f.match === undefined || sameText(f.node.value, f.match));
   for (const f of inputs) {
@@ -2438,9 +2508,9 @@ function confirmPanel(spec) {
     }
   });
   panel.node = el('div', { class: 'confirm', role: 'group', 'aria-label': spec.label },
-    el('p', { class: 'confirm-ask' }, spec.ask),
+    spec.ask && el('p', { class: 'confirm-ask' }, spec.ask),
     inputs.map((f) => el('label', { class: 'field' }, f.label, f.node)),
-    el('label', { class: 'field' }, 'Note', el('span', { class: 'hint' }, `Optional, at most ${int(NOTE_MAX)} characters.`), noteBox),
+    el('label', { class: 'field' }, spec.noteLabel ?? 'Note', el('span', { class: 'hint' }, `Optional, at most ${int(NOTE_MAX)} characters.`), noteBox),
     el('div', { class: 'action-row' }, go, cancel),
     msg);
   return panel;
@@ -2449,14 +2519,15 @@ function confirmPanel(spec) {
 // ── Closing a report ───────────────────────────────────────────────────────
 
 // docs/claude/moderation.md in glug-app, "IF A REPORT MAY BE ILLEGAL IMAGERY", word for word (the five steps in plain
-// words, fix series S3e, 22 Dec 2026; the technical notes stay in that file). A string is text, ['b', text] bold,
+// words, fix series S3e, 22 Dec 2026; steps 2 and 3 revised 23 Dec 2026, fix series prompt 2: 13 months, the legal
+// hold, Mark open; the technical notes stay in that file). A string is text, ['b', text] bold,
 // ['a', url] a link.
 const ILLEGAL_HEAD = 'If a report may be illegal imagery (child sexual abuse material): read this first';
 const ILLEGAL_INTRO = 'This is an operating checklist for the two founders, not legal advice. When in doubt, stop after step 2 and call a lawyer before anything else.';
 const ILLEGAL_STEPS = [
   [['b', "Do not copy, download, screenshot, forward or show the image to anyone"], ", Glug's team included, and look at it no longer than it takes to decide. Do not ask the person who reported it for more. Do not tell the reported person."],
-  [['b', "Preserve it."], " In /admin, open the report and close it with \"Illegal imagery\" ticked. A report closed this way is never cleared out: Glug keeps its record of what was reported and its private copy of the photo for good (every other closed report loses them 90 days after it is closed). US law (18 U.S.C. § 2258A, as amended by the REPORT Act of 2024) asks a provider to keep what it reported for one year: do not delete the report, the evidence or the account's records by hand meanwhile."],
-  [['b', "Report it to NCMEC's CyberTipline"], ", as soon as reasonably possible: ", ['a', CYBERTIPLINE], " (or 1-800-843-5678). A provider in the US that learns of apparent child sexual abuse material on its service must report it there (18 U.S.C. § 2258A). Give what the report and its evidence say (the account's id, the display name, when the photo was set, when it was reported); note the CyberTipline report number in the report's note field in /admin."],
+  [['b', "Preserve it."], " In /admin, open the report and close it with \"Illegal imagery\" ticked. Glug then keeps its record of what was reported and its private copy of the photo for 13 months after the report was last closed, and deletes them after that (every other closed report loses them 90 days after it is closed). US law (18 U.S.C. § 2258A, as amended by the REPORT Act of 2024) asks a provider to keep what it reported for one year from its report to NCMEC (step 3), which comes after this close: do not delete the report, the evidence or the account's records by hand meanwhile. If law enforcement asks Glug to keep them longer, put the report on legal hold in /admin: a report on legal hold keeps everything until a founder lifts the hold."],
+  [['b', "Report it to NCMEC's CyberTipline"], ", as soon as reasonably possible: ", ['a', CYBERTIPLINE], " (or 1-800-843-5678). A provider in the US that learns of apparent child sexual abuse material on its service must report it there (18 U.S.C. § 2258A). Give what the report and its evidence say (the account's id, the display name, when the photo was set, when it was reported). Then put the CyberTipline report number on the report: a closed report has no note field, so in /admin press Mark open, then close the report again with \"Illegal imagery\" ticked and the number in the note. Opening it again keeps its record of what was reported, its private copy of the photo and its mark, and the 13 months of step 2 start again from this close."],
   [['b', "Then remove it from the app"], ": in /admin, take the profile photo down (Glug makes its private copy first, then takes the photo off the profile and deletes it; if the file cannot be deleted at once, Glug deletes it within the hour, or press Remove again), and delete the account if it should go (Delete account). Removal comes after preservation, never before: the private copy is what was reported."],
   ["If the image arrived another way than a report (a founder saw it), file a report on the person from the app first so the evidence is taken, then follow steps 2 to 4."],
 ];
@@ -2506,7 +2577,9 @@ function closeForm(rep, node) {
     el('label', { class: 'field' }, 'Closing note',
       el('span', { class: 'hint' }, `Optional, at most ${int(NOTE_MAX)} characters. For illegal imagery, the CyberTipline report number.`), noteBox),
     el('div', { class: 'illegal' },
-      el('label', { class: 'pick illegal-pick' }, illegal, el('span', {}, 'Illegal imagery (preserve the evidence, report to NCMEC first)')),
+      el('label', { class: 'pick illegal-pick' }, illegal,
+        el('span', {}, 'Illegal imagery (preserve the evidence, report to NCMEC first)',
+          el('span', { class: 'hint' }, 'The evidence is kept for 13 months after the report is closed (longer on legal hold).'))),
       el('p', { class: 'illegal-link' }, 'NCMEC CyberTipline: ', cyberTipLink()),
       illegalSteps()),
     el('div', { class: 'action-row' }, go),

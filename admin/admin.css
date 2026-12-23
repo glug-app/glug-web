@@ -938,6 +938,9 @@ button { font: inherit; }
 
 .chip-illegal { border-color: var(--alert); background: var(--alert); color: var(--bone); }
 
+/* On legal hold: law enforcement asked Glug to keep the evidence */
+.chip-hold { border-color: var(--ink); color: var(--ink); }
+
 .report-buttons { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 
 .report-toggle { gap: 0.625rem; }
@@ -1017,6 +1020,8 @@ button { font: inherit; }
 .pick.illegal-pick { align-items: flex-start; font-weight: 500; }
 
 .pick.illegal-pick input { margin-top: 0.1875rem; accent-color: var(--alert); }
+
+.pick.illegal-pick .hint { display: block; margin-top: 0.125rem; }
 
 .illegal-link { margin: 0; font-size: 0.875rem; overflow-wrap: anywhere; }
 
