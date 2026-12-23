@@ -1031,8 +1031,6 @@ button { font: inherit; }
 .illegal-steps a,
 .illegal-link a { color: var(--vine-olive); overflow-wrap: anywhere; }
 
-.illegal-steps code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.75rem; overflow-wrap: anywhere; }
-
 /* New profile photos */
 .avatars {
   display: grid;

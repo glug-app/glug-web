@@ -54,6 +54,7 @@ const state = {
   builds: savedBuilds(), // "release" (store builds), "all" or picked build keys
   metrics: null,
   metricsBuilds: null, // the builds choice the loaded metrics answer
+  metricsTest: null, // the include_test the loaded metrics answer was asked with
   metricsBusy: false,
   metricsError: null,
   reports: null,
@@ -62,6 +63,11 @@ const state = {
   reportsNotice: null,
   reportsFilter: 'open',
   reportsOpen: new Set(), // the ids of the reports opened to their evidence and actions
+  reportsTest: null, // the include_test the loaded reports answer was asked with
+  reportsSaving: new Map(), // report id -> 'close' or 'review' while that answer is awaited
+  drafts: new Map(), // what is typed or ticked in a report's Close form, drawn again into every redraw (see closeForm)
+  confirms: new Map(), // row key -> { kind, panel }: the confirm open in that row, put back as it stands into every redraw
+  photoFails: new Map(), // report id -> { text, retry }: why its evidence photo is not shown, said again on every redraw
   avatars: null, // the `avatars` answer: the new profile photos, under Reports
   avatarsBusy: false,
   avatarsError: null,
@@ -636,13 +642,14 @@ function endSession(message) {
 
 function resetData() {
   Object.assign(state, {
-    metrics: null, metricsBuilds: null, metricsBusy: false, metricsError: null,
+    metrics: null, metricsBuilds: null, metricsTest: null, metricsBusy: false, metricsError: null,
     reports: null, reportsBusy: false, reportsError: null, reportsNotice: null, reportsOpen: new Set(),
+    reportsTest: null, reportsSaving: new Map(), drafts: new Map(), confirms: new Map(), photoFails: new Map(),
     avatars: null, avatarsBusy: false, avatarsError: null,
     events: eventsChoices(),
   });
   Object.assign(pickers, { names: [], people: [], namesKey: '', peopleKey: '', known: new Map() });
-  Object.assign(buildsData, { list: null, known: new Map(), drawn: '' });
+  Object.assign(buildsData, { list: null, test: null, known: new Map(), drawn: '' });
   metricsSeq += 1;
   reportsSeq += 1;
   avatarsSeq += 1;
@@ -834,16 +841,18 @@ async function startDashboard() {
 /** `metrics` reads every table in full, so it runs on load and on Refresh only. */
 async function loadMetrics() {
   const seq = ++metricsSeq;
+  const includeTest = state.includeTest;
   state.metricsBusy = true;
   state.metricsError = null;
   updateChrome();
   try {
     const builds = buildsParam();
-    const answer = await call({ action: 'metrics', include_test: state.includeTest, builds });
+    const answer = await call({ action: 'metrics', include_test: includeTest, builds });
     if (seq !== metricsSeq) return;
     state.metrics = answer;
     state.metricsBuilds = builds;
-    syncBuilds(answer);
+    state.metricsTest = includeTest;
+    syncBuilds(answer, includeTest);
   } catch (e) {
     if (e instanceof SignedOut || seq !== metricsSeq) return;
     if (e.status === 403) {
@@ -851,6 +860,14 @@ async function loadMetrics() {
       return;
     }
     state.metricsError = e;
+    // After a flip of "Hide test accounts", figures counted the other way are not kept as these: the view says they did not
+    // load. The Builds panel's list goes too when its people were counted the other way (an Events answer may already have
+    // brought one counted this way), until an answer brings it back.
+    if (state.metricsTest !== includeTest) Object.assign(state, { metrics: null, metricsBuilds: null, metricsTest: null });
+    if (buildsData.list !== null && buildsData.test !== includeTest) {
+      Object.assign(buildsData, { list: null, test: null });
+      drawBuildsPicker();
+    }
   } finally {
     if (seq === metricsSeq) state.metricsBusy = false;
   }
@@ -861,14 +878,16 @@ async function loadMetrics() {
 
 async function loadReports() {
   const seq = ++reportsSeq;
+  const includeTest = state.includeTest;
   state.reportsBusy = true;
   state.reportsError = null;
   updateChrome();
   try {
-    const answer = await call({ action: 'reports', filter: state.reportsFilter, include_test: state.includeTest });
+    const answer = await call({ action: 'reports', filter: state.reportsFilter, include_test: includeTest });
     if (seq !== reportsSeq) return;
     if (Array.isArray(answer?.reports)) answer.reports.forEach(keepReport);
     state.reports = answer;
+    state.reportsTest = includeTest;
   } catch (e) {
     if (e instanceof SignedOut || seq !== reportsSeq) return;
     if (e.status === 403) {
@@ -876,6 +895,8 @@ async function loadReports() {
       return;
     }
     state.reportsError = e;
+    // After a flip, a list counted the other way is not kept as this one, nor its counts in the badge (which falls back to the metrics).
+    if (state.reportsTest !== includeTest) Object.assign(state, { reports: null, reportsTest: null });
   } finally {
     if (seq === reportsSeq) state.reportsBusy = false;
   }
@@ -1034,6 +1055,7 @@ function updateChrome() {
 
 function renderView() {
   if (!shell.main) return;
+  const typing = focusedDraft(); // a form field being typed in keeps its focus through the redraw
   destroyCharts();
   stopEvents();
   releasePhotos(); // the view is drawn again or left: its photos go with it
@@ -1057,9 +1079,29 @@ function renderView() {
   }
   clear(shell.main);
   add(shell.main, body);
+  refocus(typing, shell.main);
   mountCharts();
   if (view.id === 'events') startEvents();
   updateChrome();
+}
+
+/** The form field being typed in, so a redraw can give it back its focus and caret: the same field (a kept confirm's)
+ *  or the one drawn again in its place (a Close form's, found by its data-draft name). */
+function focusedDraft() {
+  const a = document.activeElement;
+  if (!a || !shell.main?.contains(a) || !a.matches('input, textarea')) return null;
+  return { node: a, name: a.dataset.draft ?? null, start: a.selectionStart, end: a.selectionEnd };
+}
+
+function refocus(typing, root) {
+  if (!typing || !root) return false;
+  const node = typing.node.isConnected
+    ? typing.node
+    : typing.name && [...root.querySelectorAll('[data-draft]')].find((n) => n.dataset.draft === typing.name);
+  if (!node) return false;
+  node.focus({ preventScroll: true });
+  if (typeof typing.start === 'number') node.setSelectionRange(typing.start, typing.end);
+  return true;
 }
 
 // ── Builds ──────────────────────────────────────────────────────────────────
@@ -1074,7 +1116,7 @@ function renderView() {
 
 const BUILDS_QUICK = [['release', 'Store builds'], ['all', 'All builds']];
 const PLATFORM_ORDER = ['ios', 'android', 'web'];
-const buildsData = { list: null, known: new Map(), drawn: '' }; // the last answer's list; every build seen; what the panel shows
+const buildsData = { list: null, test: null, known: new Map(), drawn: '' }; // the last answer's list and the include_test it was counted with; every build seen; what the panel shows
 
 /** The panel floats over the page from the header button and takes no room, so opening it
  *  moves nothing. A choice in it applies at once and leaves it open; it closes on a press
@@ -1137,11 +1179,12 @@ function byBuilds(m) {
 }
 
 /** The list comes with every metrics and events answer, and is null from a server that does not know builds. */
-function syncBuilds(answer) {
+function syncBuilds(answer, includeTest) {
   const list = Array.isArray(answer?.builds)
     ? answer.builds.filter((b, i, all) => typeof b?.key === 'string' && b.key !== '' && all.findIndex((x) => x?.key === b.key) === i)
     : null;
   buildsData.list = list;
+  buildsData.test = includeTest;
   for (const b of list ?? []) buildsData.known.set(b.key, b);
   drawBuildsPicker();
 }
@@ -1874,6 +1917,11 @@ function reportCard(rep) {
   const toggle = el('button', { class: 'btn report-toggle', type: 'button', 'aria-expanded': 'false', 'aria-controls': more.id },
     el('span', { class: 'row-mark', 'aria-hidden': 'true' }), 'Evidence and actions');
   const reopen = reviewed && el('button', { class: 'btn', type: 'button' }, 'Mark open');
+  const saving = state.reportsSaving.get(rep.id); // drawn again while its close or Mark open waits for the answer
+  if (reopen && saving) {
+    reopen.disabled = true;
+    if (saving === 'review') reopen.textContent = 'Saving';
+  }
   const error = el('p', { class: 'form-msg is-error', role: 'alert', hidden: true });
   const node = el('article', { class: cls('card', 'report', rep.overdue && 'is-overdue', rep.illegal_imagery === true && 'is-illegal'), 'data-id': rep.id },
     el('div', { class: 'report-head' },
@@ -1881,7 +1929,7 @@ function reportCard(rep) {
       el('span', { class: 'report-age', title: stamp(rep.created_at) }, `Filed ${ageText(rep.age_hours)}`),
       rep.overdue && el('span', { class: 'chip chip-alert' }, 'Over 24 hours'),
       rep.illegal_imagery === true && el('span', { class: 'chip chip-illegal' }, 'Illegal imagery: preserved'),
-      rep.from_test_account === true && el('span', { class: 'chip' }, 'Test account')),
+      rep.from_test_account === true && el('span', { class: 'chip' }, 'Filed by a test account')),
     targetField(rep.target),
     field('Details', rep.details ? el('p', { class: 'details' }, rep.details) : el('span', { class: 'muted' }, 'None given')),
     field('Reporter', rep.reporter_name ?? NA),
@@ -1899,7 +1947,10 @@ function reportCard(rep) {
     more.hidden = !open;
     toggle.setAttribute('aria-expanded', String(open));
     if (open) state.reportsOpen.add(rep.id);
-    else state.reportsOpen.delete(rep.id);
+    else {
+      state.reportsOpen.delete(rep.id);
+      state.photoFails.delete(rep.id); // opened again, its photo is asked for again
+    }
   };
   toggle.addEventListener('click', () => set(more.hidden));
   if (reopen) reopen.addEventListener('click', () => review(node, rep, false, reopen, error));
@@ -1966,31 +2017,55 @@ function evidencePhoto(rep, ev) {
 
 /** Asks the server for a fresh two-minute link, fetches the photo with it and draws it in `holder`.
  *  The link lives only in this call: never in the page, a link, a download name, the console or
- *  storage. Closing the report releases the photo (see the photos section below). */
+ *  storage. Closing the report releases the photo (see the photos section below). A photo that
+ *  cannot load says so once: drawn again (the switch, Refresh, Open/All), its report shows the same
+ *  words and asks nothing. Only its Try again asks again, for this report alone. */
 async function showEvidencePhoto(rep, holder) {
+  const test = state.reportsTest ?? state.includeTest; // asked like the list this report was drawn from
   const say = (text, retry) => {
     if (!holder.isConnected && holder.firstChild) return; // the report was closed meanwhile
     releasePhotos(holder);
     clear(holder);
     add(holder, [el('span', { class: 'muted' }, text),
-      retry && [' ', el('button', { class: 'link-btn', type: 'button', onclick: () => showEvidencePhoto(rep, holder) }, 'Try again')]]);
+      retry && [' ', el('button', { class: 'link-btn', type: 'button', onclick: () => {
+        state.photoFails.delete(rep.id);
+        showEvidencePhoto(rep, holder);
+      } }, 'Try again')]]);
   };
+  const fail = (text, retry = true) => {
+    if (!holder.isConnected) return; // closed or drawn again meanwhile: the answer is not this card's
+    state.photoFails.set(rep.id, { text, retry });
+    say(text, retry);
+  };
+  const failed = state.photoFails.get(rep.id);
+  if (failed) {
+    say(failed.text, failed.retry);
+    return;
+  }
   say('Loading the photo');
   let url;
   try {
-    url = await freshPhotoUrl(rep.id, rep.reviewed_at === null);
+    url = await freshPhotoUrl(rep.id, rep.reviewed_at === null, test);
   } catch (e) {
     if (e instanceof SignedOut) return;
     if (e.status === 403) {
       renderNotAdmin();
       return;
     }
-    say(`The photo's link did not load (${errorText(e)}).`, true);
+    fail(`The photo's link did not load (${errorText(e)}).`);
     return;
   }
   if (!holder.isConnected) return;
+  if (url === PRESERVED) {
+    fail('Preserved, and not shown here.', false); // marked illegal imagery since this card was drawn: never loaded again
+    return;
+  }
+  if (url === undefined) {
+    fail('The server no longer lists this report, so its photo cannot be shown.');
+    return;
+  }
   if (!photoUrlOk(url)) {
-    say('The private copy of the photo is not ready yet.', true);
+    fail('The private copy of the photo is not ready yet.');
     return;
   }
   const photo = newPhoto('evidence-img', 'The reported profile photo', holder);
@@ -1998,7 +2073,7 @@ async function showEvidencePhoto(rep, holder) {
   try {
     drawn = await loadPhoto(photo, url, EVIDENCE_BOX, false);
   } catch {
-    if (photos.has(photo)) say('The photo did not load.', true);
+    if (photos.has(photo)) fail('The photo did not load.');
     return;
   }
   if (!drawn) return; // released: the report was closed meanwhile
@@ -2010,26 +2085,33 @@ async function showEvidencePhoto(rep, holder) {
   holder.append(photo.canvas);
 }
 
-const photoAsks = new Map(); // filter -> the reports answer in flight, shared by the reports opened together
+const photoAsks = new Map(); // "filter include_test" -> the reports answer in flight, shared by the reports opened together
+const PRESERVED = Symbol('preserved'); // the fresh row says illegal imagery: the photo is never loaded
 
-/** The evidence photo's link from a fresh `reports` answer, which is then dropped. An open report is
- *  in the "open" list (or in "all" if it was closed meanwhile); a closed one in "all" (the newest 200). */
-async function freshPhotoUrl(id, open) {
+/** The evidence photo's link from a fresh `reports` answer asked like the list on screen (its include_test), which is
+ *  then dropped: the link, null when the report has none, PRESERVED when the fresh row is marked illegal imagery, or
+ *  undefined when no answer holds the report. An open report is in the "open" list (or in "all" if it was closed
+ *  meanwhile); a closed one in "all" (the newest 200). */
+async function freshPhotoUrl(id, open, includeTest) {
   for (const filter of open ? ['open', 'all'] : ['all']) {
-    let ask = photoAsks.get(filter);
+    const key = `${filter} ${includeTest}`;
+    let ask = photoAsks.get(key);
     if (!ask) {
-      ask = call({ action: 'reports', filter });
-      photoAsks.set(filter, ask);
+      ask = call({ action: 'reports', filter, include_test: includeTest });
+      photoAsks.set(key, ask);
       const done = () => {
-        if (photoAsks.get(filter) === ask) photoAsks.delete(filter);
+        if (photoAsks.get(key) === ask) photoAsks.delete(key);
       };
       ask.then(done, done);
     }
     const answer = await ask;
     const row = Array.isArray(answer?.reports) ? answer.reports.find((r) => r?.id === id) : undefined;
-    if (row) return typeof row.evidence_photo_url === 'string' ? row.evidence_photo_url : null;
+    if (row) {
+      if (row.illegal_imagery === true) return PRESERVED;
+      return typeof row.evidence_photo_url === 'string' ? row.evidence_photo_url : null;
+    }
   }
-  return null;
+  return undefined;
 }
 
 /** A photo link the page fetches: the Supabase project's, and in fixture mode this page's own too. */
@@ -2169,7 +2251,7 @@ function takedownBlock(rep) {
     specs.push(deleteAccountSpec(ids.user_id, name));
   }
   return el('div', { class: 'report-part' }, subTitle('Take down'),
-    specs.length > 0 ? actionRow(specs) : el('p', { class: 'muted' }, 'Nothing this report names is left to take down.'));
+    specs.length > 0 ? actionRow(specs, `report:${rep.id}`) : el('p', { class: 'muted' }, 'Nothing this report names is left to take down.'));
 }
 
 /** What each takedown says before it runs and after it ran. */
@@ -2229,33 +2311,66 @@ function deleteAccountSpec(userId, name) {
   };
 }
 
-/** A row of action buttons, each opening its own confirm under the row (one at a time). */
-function actionRow(specs) {
+/** A row of action buttons, each opening its own confirm under the row (one at a time). `key` names the row: the
+ *  confirm open in it is kept in state.confirms as it stands (what is typed, a send on its way) and put back into
+ *  every redraw (the switch, Refresh, Open/All, a view change, the photos list drawn again) until it is closed
+ *  (Cancel, its button, another action in the row, signing out) or sent: a confirm that went through shows its answer
+ *  until Done or the next redraw. While a send is on its way the row's buttons wait with it. A closed confirm opens
+ *  empty. */
+function actionRow(specs, key) {
   const slot = el('div', { class: 'action-slot' });
+  const kept = typeof key === 'string'; // a row without a key keeps nothing
+  const shut = () => {
+    for (const b of buttons) b.setAttribute('aria-expanded', 'false');
+    clear(slot);
+    if (kept) state.confirms.delete(key);
+  };
+  const show = (b, kind, panel) => {
+    for (const other of buttons) other.setAttribute('aria-expanded', 'false');
+    clear(slot);
+    b.setAttribute('aria-expanded', 'true');
+    panel.close = () => {
+      shut();
+      b.focus();
+    };
+    panel.lock = (on) => {
+      for (const x of buttons) x.disabled = on;
+    };
+    panel.keep = () => {
+      if (kept) state.confirms.set(key, { kind, panel });
+    };
+    panel.sent = () => {
+      if (kept && state.confirms.get(key)?.panel === panel) state.confirms.delete(key);
+    };
+    slot.append(panel.node);
+    panel.lock(panel.sending);
+    if (kept) state.confirms.set(key, { kind, panel });
+  };
   const buttons = specs.map((spec) => {
     const b = el('button', { class: 'btn', type: 'button', 'aria-expanded': 'false' }, spec.label);
     b.addEventListener('click', () => {
-      const opening = b.getAttribute('aria-expanded') !== 'true';
-      for (const other of buttons) other.setAttribute('aria-expanded', 'false');
-      clear(slot);
-      if (!opening) return;
-      b.setAttribute('aria-expanded', 'true');
-      slot.append(confirmPanel(spec, () => {
-        b.setAttribute('aria-expanded', 'false');
-        clear(slot);
-        b.focus();
-      }));
+      if (b.getAttribute('aria-expanded') === 'true') {
+        shut();
+        return;
+      }
+      show(b, spec.kind, confirmPanel(spec));
       slot.querySelector('input, textarea')?.focus();
     });
     return b;
   });
+  const open = kept ? state.confirms.get(key) : undefined;
+  const was = open ? specs.findIndex((spec) => spec.kind === open.kind) : -1;
+  if (was >= 0) show(buttons[was], open.kind, open.panel); // open before the redraw: the same panel, as it stands
   return el('div', { class: 'actions' }, el('div', { class: 'action-row' }, buttons), slot);
 }
 
 const sameText = (a, b) => a.trim().normalize('NFC') === b.trim().normalize('NFC');
 
-/** The confirm: what the action does, any value it needs, an optional note, then the button that sends it. */
-function confirmPanel(spec, close) {
+/** The confirm: what the action does, any value it needs, an optional note, then the button that sends it. Its
+ *  `close`, `lock`, `keep` and `sent` are set by the row that shows it, and set again whenever a redraw puts the panel
+ *  into a new row. A panel used again after a send went through (typed in, or sent again) is kept again. */
+function confirmPanel(spec) {
+  const panel = { node: null, sending: false, close: () => {}, lock: () => {}, keep: () => {}, sent: () => {} };
   const msg = el('p', { class: 'form-msg', role: 'status', 'aria-live': 'polite' });
   const inputs = (spec.fields ?? []).map((f) => ({
     ...f,
@@ -2263,9 +2378,15 @@ function confirmPanel(spec, close) {
   }));
   const noteBox = el('textarea', { class: 'input note-input', name: 'note', maxlength: NOTE_MAX, rows: '2' });
   const go = el('button', { class: 'btn btn-danger', type: 'button' }, spec.label);
-  const cancel = el('button', { class: 'btn', type: 'button', onclick: close }, 'Cancel');
+  const cancel = el('button', { class: 'btn', type: 'button', onclick: () => panel.close() }, 'Cancel');
   const matched = () => inputs.every((f) => f.match === undefined || sameText(f.node.value, f.match));
-  for (const f of inputs) f.node.addEventListener('input', () => { go.disabled = !matched(); });
+  for (const f of inputs) {
+    f.node.addEventListener('input', () => {
+      panel.keep();
+      go.disabled = panel.sending || !matched();
+    });
+  }
+  noteBox.addEventListener('input', () => panel.keep());
   go.disabled = !matched();
   go.addEventListener('click', async () => {
     const values = Object.fromEntries(inputs.map((f) => [f.key, f.node.value]));
@@ -2279,12 +2400,16 @@ function confirmPanel(spec, close) {
     const body = spec.send(values);
     const typedNote = noteBox.value.trim();
     if (typedNote) body.note = typedNote;
+    panel.sending = true;
+    panel.keep();
+    panel.lock(true);
     go.disabled = true;
     cancel.disabled = true;
     msg.textContent = 'Sending';
     try {
       msg.textContent = spec.done(await call(body));
       cancel.textContent = 'Done';
+      panel.sent(); // a redraw no longer puts it back
     } catch (e) {
       if (e instanceof SignedOut) return;
       if (e.status === 403 && e.code !== 'refused') {
@@ -2300,16 +2425,19 @@ function confirmPanel(spec, close) {
           : `That did not go through (${errorText(e)}).`;
       }
     } finally {
+      panel.sending = false;
+      panel.lock(false);
       go.disabled = !matched();
       cancel.disabled = false;
     }
   });
-  return el('div', { class: 'confirm', role: 'group', 'aria-label': spec.label },
+  panel.node = el('div', { class: 'confirm', role: 'group', 'aria-label': spec.label },
     el('p', { class: 'confirm-ask' }, spec.ask),
     inputs.map((f) => el('label', { class: 'field' }, f.label, f.node)),
     el('label', { class: 'field' }, 'Note', el('span', { class: 'hint' }, `Optional, at most ${int(NOTE_MAX)} characters.`), noteBox),
     el('div', { class: 'action-row' }, go, cancel),
     msg);
+  return panel;
 }
 
 // ── Closing a report ───────────────────────────────────────────────────────
@@ -2335,7 +2463,6 @@ function illegalSteps() {
   const part = (p) => {
     if (typeof p === 'string') return p;
     if (p[0] === 'b') return el('strong', {}, p[1]);
-    if (p[0] === 'c') return el('code', {}, p[1]);
     return cyberTipLink();
   };
   return el('div', { class: 'illegal-steps' },
@@ -2344,11 +2471,28 @@ function illegalSteps() {
     el('ol', {}, ILLEGAL_STEPS.map((step) => el('li', {}, step.map(part)))));
 }
 
-/** close_report with a note, after marking it illegal imagery when ticked; the answer is the closed report. */
+/** close_report with a note, after marking it illegal imagery when ticked; the answer is the closed report. What is
+ *  typed and ticked stays in state.drafts, so every redraw (the switch, Refresh, Open/All, a view change) draws it
+ *  again; it goes once the close goes through as typed, or at sign-out. */
 function closeForm(rep, node) {
-  const noteBox = el('textarea', { class: 'input note-input', name: 'note', maxlength: NOTE_MAX, rows: '2' });
-  const illegal = el('input', { type: 'checkbox' });
+  const key = `close:${rep.id}`;
+  const draft = state.drafts.get(key);
+  const noteBox = el('textarea', { class: 'input note-input', name: 'note', maxlength: NOTE_MAX, rows: '2', 'data-draft': `${key}:note` });
+  const illegal = el('input', { type: 'checkbox', 'data-draft': `${key}:illegal` });
+  noteBox.value = draft?.note ?? '';
+  illegal.checked = draft?.illegal === true;
+  const keep = () => {
+    if (noteBox.value === '' && !illegal.checked) state.drafts.delete(key);
+    else state.drafts.set(key, { note: noteBox.value, illegal: illegal.checked });
+  };
+  noteBox.addEventListener('input', keep);
+  illegal.addEventListener('change', keep);
   const go = el('button', { class: 'btn btn-primary', type: 'button' }, 'Close the report');
+  const saving = state.reportsSaving.get(rep.id); // drawn again while its close waits for the answer
+  if (saving) {
+    go.disabled = true;
+    if (saving === 'close') go.textContent = 'Closing';
+  }
   const msg = el('p', { class: 'form-msg is-error', role: 'alert', hidden: true });
   go.addEventListener('click', () => closeReport(node, rep, noteBox.value, illegal.checked, go, msg));
   return el('div', { class: 'report-part close-form', role: 'group', 'aria-label': 'Close the report' },
@@ -2364,23 +2508,25 @@ function closeForm(rep, node) {
 }
 
 async function closeReport(node, rep, noteText, illegal, button, msg) {
+  state.reportsSaving.set(rep.id, 'close');
   button.disabled = true;
   button.textContent = 'Closing';
   msg.hidden = true;
   const body = { action: 'close_report', report_id: rep.id, illegal };
   const typed = noteText.trim();
   if (typed) body.note = typed;
+  let report;
   try {
-    const { report } = await call(body);
-    replaceReport(node, rep, keepReport(report));
+    ({ report } = await call(body));
   } catch (e) {
+    state.reportsSaving.delete(rep.id);
     if (e instanceof SignedOut) return;
     if (e.status === 403) {
       renderNotAdmin();
       return;
     }
-    if (e.status === 0 || e.status === 404 || e.status >= 500) {
-      // the mark and the close can apply before an error, so reload the list
+    if (e.status === 0 || e.status === 404 || e.status >= 500 || !button.isConnected) {
+      // the mark and the close can apply before an error, so reload the list (as when this form was drawn again meanwhile)
       state.reportsNotice = `The server did not confirm that change (${errorText(e)}). The list has been reloaded.`;
       loadReports();
       return;
@@ -2389,25 +2535,51 @@ async function closeReport(node, rep, noteText, illegal, button, msg) {
     button.textContent = 'Close the report';
     msg.textContent = `That did not save (${errorText(e)}).`;
     msg.hidden = false;
+    return;
   }
+  state.reportsSaving.delete(rep.id);
+  const draft = state.drafts.get(`close:${rep.id}`);
+  if (draft && draft.note === noteText && draft.illegal === illegal) state.drafts.delete(`close:${rep.id}`); // sent as typed
+  replaceReport(node, keepReport(report));
 }
 
-/** The answer's row replaces the page's copy and its card; the counts follow it. */
-function replaceReport(node, rep, report) {
-  const r = state.reports;
-  const i = r.reports.findIndex((x) => x.id === rep.id);
-  if (i >= 0) r.reports[i] = report;
-  if (rep.reviewed_at === null && report.reviewed_at !== null) {
-    r.open_count = Math.max(0, r.open_count - 1);
-    if (rep.overdue) r.overdue_count = Math.max(0, r.overdue_count - 1);
-  } else if (rep.reviewed_at !== null && report.reviewed_at === null) {
-    r.open_count += 1;
-    if (report.overdue) r.overdue_count += 1;
+/** The answer's row goes into the list on screen, and the report's card on screen (the one acted on, or the one a
+ *  redraw drew since) is drawn again from it. The counts move by what the list's own copy said, so a list loaded while
+ *  the action waited (the switch, Refresh, Open/All) changes only if it held the report, and as it held it. While a
+ *  load is on its way (its answer could undo this one), or when the list does not hold the report, the list is asked
+ *  for again, so the page ends as the server and the switch say. */
+function replaceReport(node, report) {
+  if (!shell.main) return; // signed out meanwhile
+  if (report === null || typeof report !== 'object') {
+    loadReports();
+    return;
   }
-  releasePhotos(node);
-  const fresh = reportCard(report);
-  node.replaceWith(fresh);
-  fresh.querySelector('.report-toggle')?.focus();
+  const r = state.reports;
+  const i = r ? r.reports.findIndex((x) => x.id === report.id) : -1;
+  if (i >= 0) {
+    const was = r.reports[i];
+    r.reports[i] = report;
+    if (was.reviewed_at === null && report.reviewed_at !== null) {
+      r.open_count = Math.max(0, r.open_count - 1);
+      if (was.overdue) r.overdue_count = Math.max(0, r.overdue_count - 1);
+    } else if (was.reviewed_at !== null && report.reviewed_at === null) {
+      r.open_count += 1;
+      if (report.overdue) r.overdue_count += 1;
+    }
+  }
+  if (i < 0 || state.reportsBusy) loadReports();
+  const card = node.isConnected ? node : [...shell.main.querySelectorAll('.report')].find((c) => c.dataset.id === report.id);
+  if (card && i >= 0) {
+    const active = document.activeElement;
+    const inside = card.contains(active);
+    const typing = inside ? focusedDraft() : null;
+    releasePhotos(card);
+    const fresh = reportCard(report);
+    card.replaceWith(fresh);
+    // focus where it was: a field typed in on this card, if the new card still has it, else this card's toggle (the
+    // button pressed is gone); a field being typed in elsewhere keeps it
+    if (!refocus(typing, fresh) && (inside || (card === node && active === document.body))) fresh.querySelector('.report-toggle')?.focus();
+  }
   writeReportsSummary();
   updateChrome();
 }
@@ -2415,20 +2587,22 @@ function replaceReport(node, rep, report) {
 /** review_report answers the authoritative row: the card is replaced with it. Only Mark open uses it now. */
 async function review(node, rep, reviewed, button, error) {
   const label = button.textContent;
+  state.reportsSaving.set(rep.id, 'review');
   button.disabled = true;
   button.textContent = 'Saving';
   error.hidden = true;
+  let report;
   try {
-    const { report } = await call({ action: 'review_report', report_id: rep.id, reviewed });
-    replaceReport(node, rep, keepReport(report));
+    ({ report } = await call({ action: 'review_report', report_id: rep.id, reviewed }));
   } catch (e) {
+    state.reportsSaving.delete(rep.id);
     if (e instanceof SignedOut) return;
     if (e.status === 403) {
       renderNotAdmin();
       return;
     }
-    if (e.status === 0 || e.status === 404 || e.status >= 500) {
-      // The stamp can apply before an error (ADMIN_DASHBOARD.md section 9), so reload the list.
+    if (e.status === 0 || e.status === 404 || e.status >= 500 || !button.isConnected) {
+      // The stamp can apply before an error (ADMIN_DASHBOARD.md section 9), so reload the list (as when it was drawn again meanwhile).
       state.reportsNotice = `The server did not confirm that change (${errorText(e)}). The list has been reloaded.`;
       loadReports();
       return;
@@ -2437,7 +2611,10 @@ async function review(node, rep, reviewed, button, error) {
     button.textContent = label;
     error.textContent = `That did not save (${errorText(e)}).`;
     error.hidden = false;
+    return;
   }
+  state.reportsSaving.delete(rep.id);
+  replaceReport(node, keepReport(report));
 }
 
 // ── New profile photos ─────────────────────────────────────────────────────
@@ -2451,6 +2628,7 @@ function avatarsCard() {
 function drawAvatars() {
   const holder = shell.avatars;
   if (!holder) return;
+  const typing = focusedDraft(); // a Remove photo note being typed in keeps its focus
   releasePhotos(holder);
   clear(holder);
   const a = state.avatars;
@@ -2466,6 +2644,7 @@ function drawAvatars() {
     : [];
   holder.append(note(`The profile photos set in the last ${plural(a.days, 'day', 'days')} that are someone's photo now, newest first. A photo goes live as soon as it is set.`));
   holder.append(list.length > 0 ? el('ul', { class: 'avatars' }, list.map(avatarItem)) : empty('No new profile photos.'));
+  refocus(typing, holder);
 }
 
 function avatarItem(x) {
@@ -2477,7 +2656,7 @@ function avatarItem(x) {
     el('div', { class: 'avatar-text' },
       el('p', { class: 'avatar-name' }, name ?? 'No name', x.is_test === true && [' ', el('span', { class: 'chip' }, 'test account')]),
       el('p', { class: 'avatar-when' }, `Set ${stamp(x.changed_at)}`),
-      isId(x.user_id) && actionRow([{ ...takedownSpec('remove_avatar', x.user_id, undefined), label: 'Remove photo' }])));
+      isId(x.user_id) && actionRow([{ ...takedownSpec('remove_avatar', x.user_id, undefined), label: 'Remove photo' }], `avatar:${x.user_id}:${x.url}`)));
 }
 
 /** A listed photo, drawn once it nears the screen. If it does not load, its square says so. */
@@ -3053,7 +3232,7 @@ async function poll(force = false) {
     const answer = await call(body);
     if (run !== eventsRun) return;
     syncPickers(answer);
-    syncBuilds(answer);
+    syncBuilds(answer, body.include_test === true);
     target.byBuilds = Array.isArray(answer.builds) && state.builds !== 'all'; // the server filtered by build
     mergeRows(Array.isArray(answer.rows) ? answer.rows : [], target.loaded);
     target.loaded = true;
@@ -3158,7 +3337,7 @@ async function loadWindow(older) {
     const answer = await call(body);
     if (run !== eventsRun) return;
     syncPickers(answer);
-    syncBuilds(answer);
+    syncBuilds(answer, body.include_test === true);
     target.byBuilds = Array.isArray(answer.builds) && state.builds !== 'all';
     for (const r of Array.isArray(answer.rows) ? answer.rows : []) {
       if (!isEventRow(r) || target.byId.has(r.id)) continue;
@@ -3861,7 +4040,7 @@ function testersTable(rows, full) {
 function personDetail(p) {
   return [
     sentenceHistory(p),
-    isId(p.userId) && el('div', { class: 'person-actions' }, actionRow([deleteAccountSpec(p.userId, nameOf(p))])),
+    isId(p.userId) && el('div', { class: 'person-actions' }, actionRow([deleteAccountSpec(p.userId, nameOf(p))], `person:${p.userId}`)),
   ];
 }
 
