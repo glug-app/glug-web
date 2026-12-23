@@ -1012,7 +1012,13 @@ function currentView() {
 
 function route() {
   const id = location.hash.slice(1);
+  const was = state.view;
   state.view = VIEWS.some((v) => v.id === id) ? id : DEFAULT_VIEW;
+  // Leaving a view closes and empties its Delete account confirms, so a typed name and an armed button never wait for
+  // the way back. A redraw inside the view keeps them, and so does a delete still on its way, until it answers.
+  if (state.view !== was) {
+    for (const [key, kept] of state.confirms) if (kept.kind === 'delete_account' && !kept.panel.sending) state.confirms.delete(key);
+  }
   setBuildsOpen(false);
   renderView();
   // keep the current tab in sight in the phone tab row
