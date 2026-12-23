@@ -297,7 +297,7 @@ async function fixtureCall(body) {
     case 'metrics':
       return fixtureMetrics(body);
     case 'reports': {
-      const all = fixture.reports.reports;
+      const all = fixture.reports.reports.filter((r) => body.include_test === true || r.from_test_account !== true);
       const open = all.filter((r) => r.reviewed_at === null);
       const filter = body.filter ?? 'open';
       return {
@@ -865,7 +865,7 @@ async function loadReports() {
   state.reportsError = null;
   updateChrome();
   try {
-    const answer = await call({ action: 'reports', filter: state.reportsFilter });
+    const answer = await call({ action: 'reports', filter: state.reportsFilter, include_test: state.includeTest });
     if (seq !== reportsSeq) return;
     if (Array.isArray(answer?.reports)) answer.reports.forEach(keepReport);
     state.reports = answer;
@@ -920,6 +920,7 @@ function refresh() {
 function toggleTest() {
   state.includeTest = !state.includeTest;
   loadMetrics();
+  loadReports(); // Reports and its badge follow the switch (admin-dashboard leaves test accounts' reports out unless include_test)
   restartEvents(); // only when the Events view is open
 }
 
@@ -1879,7 +1880,8 @@ function reportCard(rep) {
       el('h2', { class: 'report-reason' }, REASONS[rep.reason] ?? 'Other'),
       el('span', { class: 'report-age', title: stamp(rep.created_at) }, `Filed ${ageText(rep.age_hours)}`),
       rep.overdue && el('span', { class: 'chip chip-alert' }, 'Over 24 hours'),
-      rep.illegal_imagery === true && el('span', { class: 'chip chip-illegal' }, 'Illegal imagery: preserved')),
+      rep.illegal_imagery === true && el('span', { class: 'chip chip-illegal' }, 'Illegal imagery: preserved'),
+      rep.from_test_account === true && el('span', { class: 'chip' }, 'Test account')),
     targetField(rep.target),
     field('Details', rep.details ? el('p', { class: 'details' }, rep.details) : el('span', { class: 'muted' }, 'None given')),
     field('Reporter', rep.reporter_name ?? NA),
@@ -2312,16 +2314,17 @@ function confirmPanel(spec, close) {
 
 // ── Closing a report ───────────────────────────────────────────────────────
 
-// docs/claude/moderation.md in glug-app, "IF A REPORT MAY BE ILLEGAL IMAGERY", word for word.
-// A string is text, ['b', text] bold, ['c', text] code, ['a', url] a link.
+// docs/claude/moderation.md in glug-app, "IF A REPORT MAY BE ILLEGAL IMAGERY", word for word (the five steps in plain
+// words, fix series S3e, 22 Dec 2026; the technical notes stay in that file). A string is text, ['b', text] bold,
+// ['a', url] a link.
 const ILLEGAL_HEAD = 'If a report may be illegal imagery (child sexual abuse material): read this first';
 const ILLEGAL_INTRO = 'This is an operating checklist for the two founders, not legal advice. When in doubt, stop after step 2 and call a lawyer before anything else.';
 const ILLEGAL_STEPS = [
-  [['b', 'Do not copy, download, screenshot, forward or show the image to anyone'], ", Glug's team included, and look at it no longer than it takes to decide. Do not ask the person who reported it for more. Do not tell the reported person."],
-  [['b', 'Preserve it.'], ' In /admin, open the report and close it with "Illegal imagery" ticked (admin-dashboard ', ['c', 'close_report'], ' with ', ['c', 'illegal: true'], ', which marks ', ['c', 'reports.illegal_imagery'], "). A report so marked is never purged (storage-hooks' hourly tick skips it), so its snapshot and the private copy of the photo (bucket report-evidence) stay. US law (18 U.S.C. § 2258A, as amended by the REPORT Act of 2024) asks a provider to keep what it reported for one year: do not delete the report, the evidence or the account's records by hand meanwhile."],
-  [['b', "Report it to NCMEC's CyberTipline"], ', as soon as reasonably possible: ', ['a', CYBERTIPLINE], " (or 1-800-843-5678). A provider in the US that learns of apparent child sexual abuse material on its service must report it there (18 U.S.C. § 2258A). Give what the report and its evidence say (the account's id, the display name, when the photo was set, when it was reported); note the CyberTipline report number in the report's note field in /admin."],
-  [['b', 'Then remove it from the app'], ': in /admin, take the profile photo down (', ['c', 'takedown'], ' kind ', ['c', 'remove_avatar'], ": the private evidence copy is made first, then the photo is cleared and deleted from the public bucket; a file Storage will not delete at once stays queued and storage-hooks' hourly tick deletes it, or press Remove again), and delete the account if it should go (", ['c', 'delete_account'], ', below). Removal comes after preservation, never before: the evidence copy is what was reported.'],
-  ['If the image arrived another way than a report (a founder saw it), file a report on the person from the app first so the evidence is taken, then follow steps 2 to 4.'],
+  [['b', "Do not copy, download, screenshot, forward or show the image to anyone"], ", Glug's team included, and look at it no longer than it takes to decide. Do not ask the person who reported it for more. Do not tell the reported person."],
+  [['b', "Preserve it."], " In /admin, open the report and close it with \"Illegal imagery\" ticked. A report closed this way is never cleared out: Glug keeps its record of what was reported and its private copy of the photo for good (every other closed report loses them 90 days after it is closed). US law (18 U.S.C. § 2258A, as amended by the REPORT Act of 2024) asks a provider to keep what it reported for one year: do not delete the report, the evidence or the account's records by hand meanwhile."],
+  [['b', "Report it to NCMEC's CyberTipline"], ", as soon as reasonably possible: ", ['a', CYBERTIPLINE], " (or 1-800-843-5678). A provider in the US that learns of apparent child sexual abuse material on its service must report it there (18 U.S.C. § 2258A). Give what the report and its evidence say (the account's id, the display name, when the photo was set, when it was reported); note the CyberTipline report number in the report's note field in /admin."],
+  [['b', "Then remove it from the app"], ": in /admin, take the profile photo down (Glug makes its private copy first, then takes the photo off the profile and deletes it; if the file cannot be deleted at once, Glug deletes it within the hour, or press Remove again), and delete the account if it should go (Delete account). Removal comes after preservation, never before: the private copy is what was reported."],
+  ["If the image arrived another way than a report (a founder saw it), file a report on the person from the app first so the evidence is taken, then follow steps 2 to 4."],
 ];
 
 function cyberTipLink() {
@@ -2456,7 +2459,11 @@ function drawAvatars() {
     if (!state.avatarsError) holder.append(loading());
     return;
   }
-  const list = Array.isArray(a.avatars) ? a.avatars.filter((x) => x !== null && typeof x === 'object') : [];
+  // "Hide test accounts" on leaves a test account's photo out. toggleTest's loadReports() draws the Reports view
+  // again when its answer lands, and this list with it.
+  const list = Array.isArray(a.avatars)
+    ? a.avatars.filter((x) => x !== null && typeof x === 'object' && (state.includeTest || x.is_test !== true))
+    : [];
   holder.append(note(`The profile photos set in the last ${plural(a.days, 'day', 'days')} that are someone's photo now, newest first. A photo goes live as soon as it is set.`));
   holder.append(list.length > 0 ? el('ul', { class: 'avatars' }, list.map(avatarItem)) : empty('No new profile photos.'));
 }
