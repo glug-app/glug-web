@@ -438,17 +438,37 @@
 
   /* ── The scan card ──────────────────────────────────────────────── */
 
-  /* True when a wine's name already begins with its producer ("Domaine Leflaive
-     Puligny-Montrachet" under "Domaine Leflaive"), so the producer is named
-     once, by the name alone. Case-insensitive over the trimmed values and
-     whole-word: the name has to end there or go on with a space or
-     punctuation, so a producer "Pia" does not swallow "Piazza Red". The log
-     row's rule (glug-app src/components/feed/feedLogic.ts nameRepeatsProducer);
-     change both together. */
+  /* A producer or a name as the rule below compares it: lowercase, accents off,
+     every space and punctuation mark gone. A word-final capital sigma
+     lowercases to another letter in a whole string than on its own, so both
+     are folded to one. */
+  function labelKey(s) {
+    return s.normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase().replace(/ς/gu, 'σ').replace(/[^\p{L}\p{N}]+/gu, '');
+  }
+
+  /* Decision 15 (Glug, 23 Dec 2026): the producer is left out of a wine's
+     one-line name when the name already says it: the producer's letters and
+     digits (accents, case, spaces and punctuation ignored) begin the name's, as
+     a whole word, so a producer "Pia" does not swallow "Piazza Red". The app's
+     copy: glug-app supabase/functions/_shared/wineWords.ts. Keep the two
+     equal. */
   function nameRepeatsProducer(producer, name) {
-    var p = producer.trim();
-    var n = name.trim();
-    return p !== '' && n.slice(0, p.length).toLowerCase() === p.toLowerCase() && !/[\p{L}\p{N}]/u.test(n.charAt(p.length));
+    var key = labelKey(producer == null ? '' : String(producer));
+    if (key === '') return false;
+    var chars = Array.from((name == null ? '' : String(name)).normalize('NFD'));
+    var built = '';
+    for (var i = 0; i < chars.length; i++) {
+      built += labelKey(chars[i]); /* '' for a mark, a space or punctuation */
+      if (built.length < key.length) {
+        if (key.slice(0, built.length) !== built) return false;
+        continue;
+      }
+      if (built !== key) return false;
+      var next = i + 1;
+      while (next < chars.length && /\p{M}/u.test(chars[next])) next++; /* an accent belongs to its letter */
+      return next === chars.length || !/[\p{L}\p{N}]/u.test(chars[next]);
+    }
+    return false;
   }
 
   function pickRow(pick) {
