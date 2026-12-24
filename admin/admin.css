@@ -941,6 +941,11 @@ button { font: inherit; }
 /* On legal hold: law enforcement asked Glug to keep the evidence */
 .chip-hold { border-color: var(--ink); color: var(--ink); }
 
+/* The account a report is about is blocked */
+.chip-blocked { border-color: var(--ink); color: var(--ink); }
+
+.report-block:empty { display: none; }
+
 .report-buttons { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 
 .report-toggle { gap: 0.625rem; }

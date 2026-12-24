@@ -236,10 +236,11 @@ function mondayOf(d) {
 // ── The server ──────────────────────────────────────────────────────────────
 
 class ApiError extends Error {
-  constructor(status, code) {
+  constructor(status, code, body = null) {
     super(`${code} (${status})`);
     this.status = status;
     this.code = code;
+    this.body = body; // the refusal's own fields (delete_account's evidence_kept)
   }
 }
 
@@ -286,7 +287,7 @@ async function call(body) {
   } catch {
     json = null;
   }
-  if (!res.ok) throw new ApiError(res.status, typeof json?.error === 'string' ? json.error : 'server_error');
+  if (!res.ok) throw new ApiError(res.status, typeof json?.error === 'string' ? json.error : 'server_error', json);
   if (json === null || typeof json !== 'object') throw new ApiError(res.status, 'bad_answer');
   return json;
 }
@@ -354,7 +355,10 @@ async function fixtureCall(body) {
 //                queued true); a second one deletes the file (object_removed true)
 //   refused      accounts delete_account refuses with 403 refused (an admin's, the caller's own)
 //   sweepFails   accounts whose delete answers swept: false
+//   blocked      accounts that are blocked from the start; block_account and unblock_account move an account in and out
 //   photos       { user id: [removed, left] }, what delete_account's sweep answers
+// delete_account answers 409 evidence_kept from the reports themselves, as admin_delete_account does: while a report
+// marked illegal imagery about the account keeps its evidence.
 // A report's `evidence_photo` and `evidence_thumb` (fixture only: the photo's copy and its thumbnail's, the second
 // null for a photo from before the thumbnails) are paths that each answer signs afresh as ?token=..., as the function
 // signs two-minute links on every reports, review_report and close_report answer (admin-dashboard v28).
@@ -371,6 +375,7 @@ function fixtureModeration() {
       objectStays: new Set(m.objectStays ?? []),
       refused: new Set(m.refused ?? []),
       sweepFails: new Set(m.sweepFails ?? []),
+      blocked: new Set(m.blocked ?? []),
       photos: m.photos ?? {},
       deleted: new Set(),
     };
@@ -382,6 +387,9 @@ function fixtureReportOut(row) {
   const out = structuredClone(row);
   out.legal_hold_at = row.legal_hold_at ?? null;
   out.evidence_kept_until = fixtureKeptUntil(row);
+  const mod = fixtureModeration();
+  const account = reportAccount(row);
+  out.target_blocked = account === null || mod.deleted.has(account) ? null : mod.blocked.has(account);
   delete out.evidence_photo;
   delete out.evidence_thumb;
   const hasCopy = typeof row.evidence_photo === 'string' && row.evidence_purged !== true; // the thumbnail's copy goes with the photo's
@@ -445,6 +453,8 @@ function fixtureTakedown(b) {
     hide_collection: () => mod.collections.has(b.target_id),
     remove_avatar: person,
     reset_name: person,
+    block_account: person,
+    unblock_account: person,
   }[b.kind];
   const key = `${b.kind}:${b.target_id}`;
   // a second remove_avatar on a cleared photo whose file stayed deletes the queued file (admin-dashboard v18)
@@ -453,6 +463,12 @@ function fixtureTakedown(b) {
     return { result: 'done', object_removed: true };
   }
   if (mod.gone.has(key) || !exists()) throw new ApiError(404, 'not_found');
+  if (b.kind === 'block_account' || b.kind === 'unblock_account') {
+    if (mod.refused.has(b.target_id)) throw new ApiError(403, 'refused');
+    if (b.kind === 'block_account') mod.blocked.add(b.target_id);
+    else mod.blocked.delete(b.target_id);
+    return { result: 'done' };
+  }
   // a deleted comment and a removed photo are gone after one takedown; the others can run again
   if (b.kind === 'delete_comment' || b.kind === 'remove_avatar') mod.gone.add(key);
   if (b.kind === 'remove_avatar') return mod.objectStays.has(b.target_id) ? { result: 'done', object_removed: false, queued: true } : { result: 'done', object_removed: true };
@@ -479,6 +495,17 @@ function fixtureDeleteAccount(b) {
   const mod = fixtureModeration();
   if (mod.refused.has(b.user_id)) throw new ApiError(403, 'refused');
   if (mod.deleted.has(b.user_id) || !fixtureUsers().has(b.user_id)) throw new ApiError(404, 'not_found');
+  const keeping = fixture.reports.reports.filter((r) => r.illegal_imagery === true && r.evidence && r.evidence_purged !== true &&
+    (r.target_ids?.user_id === b.user_id || r.target_ids?.author_id === b.user_id));
+  if (keeping.length > 0) {
+    const closed = keeping.filter((r) => r.reviewed_at !== null).sort((x, y) => Date.parse(y.reviewed_at) - Date.parse(x.reviewed_at));
+    throw new ApiError(409, 'evidence_kept', {
+      error: 'evidence_kept',
+      kept_until: closed.length > 0 ? fixtureKeptUntil({ ...closed[0], legal_hold_at: null }) : null,
+      held: keeping.some((r) => typeof r.legal_hold_at === 'string'),
+      open: closed.length < keeping.length,
+    });
+  }
   mod.deleted.add(b.user_id);
   if (mod.sweepFails.has(b.user_id)) return { result: 'done', photos_removed: 0, photos_left: 0, swept: false };
   const [removed, left] = Array.isArray(mod.photos[b.user_id]) ? mod.photos[b.user_id] : [0, 0];
@@ -1059,10 +1086,11 @@ function route() {
   const id = location.hash.slice(1);
   const was = state.view;
   state.view = VIEWS.some((v) => v.id === id) ? id : DEFAULT_VIEW;
-  // Leaving a view closes and empties its Delete account confirms, so a typed name and an armed button never wait for
-  // the way back. A redraw inside the view keeps them, and so does a delete still on its way, until it answers.
+  // Leaving a view closes and empties its Delete account, Block and Unblock confirms, so a typed name and an armed
+  // button never wait for the way back. A redraw inside the view keeps them, and so does one still on its way, until
+  // it answers.
   if (state.view !== was) {
-    for (const [key, kept] of state.confirms) if (kept.kind === 'delete_account' && !kept.panel.sending) state.confirms.delete(key);
+    for (const [key, kept] of state.confirms) if (CLOSED_BY_LEAVING.has(kept.kind) && !kept.panel.sending) state.confirms.delete(key);
   }
   setBuildsOpen(false);
   renderView();
@@ -1871,12 +1899,16 @@ function fillWeeks(rows, key, endWeek) {
 // ── Reports ─────────────────────────────────────────────────────────────────
 
 const REASONS = { spam: 'Spam', offensive: 'Offensive', harassment: 'Harassment', profile_photo: 'Profile photo', other: 'Other' };
-const TAKEDOWN_KINDS = ['delete_comment', 'remove_avatar', 'reset_name', 'rename_collection', 'hide_collection', 'clear_log_text'];
+const TAKEDOWN_KINDS = ['delete_comment', 'remove_avatar', 'reset_name', 'rename_collection', 'hide_collection', 'clear_log_text', 'block_account', 'unblock_account'];
+const CLOSED_BY_LEAVING = new Set(['delete_account', 'block_account', 'unblock_account']); // confirms a view change closes
 const NOTE_MAX = 1000; // a takedown's, a delete's or a closing note, as admin-dashboard checks it
 const NAME_MAX = 40; // a collection's new name
 const AVATAR_DAYS = 30;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isId = (v) => typeof v === 'string' && UUID_RE.test(v);
+/** The account a report's Block or Unblock takes: the reported person, else a comment's author or a glug's owner (the one
+ *  admin-dashboard's target_blocked is about). Null when there is none. */
+const reportAccount = (rep) => [rep.target_ids?.user_id ?? rep.target_ids?.author_id].find(isId) ?? null;
 const CYBERTIPLINE = 'https://report.cybertip.org';
 
 function viewReports() {
@@ -1987,6 +2019,7 @@ function reportCard(rep) {
       // its evidence is kept 13 months after the last close (glug-app fix series p2): once deleted, it is no longer "preserved"
       rep.illegal_imagery === true && el('span', { class: 'chip chip-illegal' }, rep.evidence_purged === true ? 'Illegal imagery' : 'Illegal imagery: preserved'),
       rep.from_test_account === true && el('span', { class: 'chip' }, 'Filed by a test account'),
+      el('span', { class: 'chip chip-blocked', hidden: !isBlocked(rep) }, 'Blocked'),
       held && el('span', { class: 'chip chip-hold' }, `On legal hold since ${dateYear(rep.legal_hold_at)}`)),
     targetField(rep.target),
     field('Details', rep.details ? el('p', { class: 'details' }, rep.details) : el('span', { class: 'muted' }, 'None given')),
@@ -2371,8 +2404,62 @@ function takedownBlock(rep) {
     const name = rep.target?.kind === 'user' ? textOf(rep.target.display_name) : null;
     specs.push(deleteAccountSpec(ids.user_id, name));
   }
+  const block = el('div', { class: 'report-block' }, blockRow(rep));
   return el('div', { class: 'report-part' }, subTitle('Take down'),
-    specs.length > 0 ? actionRow(specs, `report:${rep.id}`) : el('p', { class: 'muted' }, 'Nothing this report names is left to take down.'));
+    specs.length > 0 ? actionRow(specs, `report:${rep.id}`) : !block.firstChild && el('p', { class: 'muted' }, 'Nothing this report names is left to take down.'),
+    block);
+}
+
+const isBlocked = (rep) => rep.target_blocked === true && reportAccount(rep) !== null;
+
+/** Block account, or Unblock for an account that is blocked; nothing when the server cannot say (no account, or its
+ *  lookup failed: target_blocked null). */
+function blockRow(rep) {
+  const account = reportAccount(rep);
+  if (account === null || typeof rep.target_blocked !== 'boolean') return null;
+  return actionRow([blockSpec(account, rep.target_blocked, rep.id)], `block:${rep.id}`);
+}
+
+/** Block and Unblock (glug-app fix series prompts 3 and 4, EXTRA.md X1), in the words of its report. */
+function blockSpec(account, blocked, reportId) {
+  const kind = blocked ? 'unblock_account' : 'block_account';
+  return {
+    kind,
+    label: blocked ? 'Unblock' : 'Block account',
+    ask: blocked
+      ? 'Unblock this account? It can sign in again. Its profile stays private.'
+      : 'Block this account? It can no longer sign in, and its records stay. Its sessions end, its notifications stop and its profile turns private.',
+    primary: blocked,
+    refused: "An admin's account, or your own, cannot be blocked.",
+    send: () => ({ action: 'takedown', kind, target_id: account, report_id: reportId }),
+    done: () => {
+      showBlocked(account, !blocked, reportId);
+      return '';
+    },
+  };
+}
+
+/** A Block or Unblock that went through: every report in the list about that account says so at once. Only the label and
+ *  the button's row are drawn again, so an evidence photo, a note being typed and any other confirm stay as they are. */
+function showBlocked(account, blocked, reportId) {
+  if (!shell.main) return; // signed out meanwhile
+  const cards = new Map([...shell.main.querySelectorAll('.report')].map((c) => [c.dataset.id, c]));
+  for (const rep of state.reports?.reports ?? []) {
+    if (reportAccount(rep) !== account) continue;
+    rep.target_blocked = blocked;
+    state.confirms.delete(`block:${rep.id}`); // it asked about the state before
+    const card = cards.get(rep.id);
+    if (!card) continue;
+    card.querySelector('.chip-blocked').hidden = !blocked;
+    const holder = card.querySelector('.report-block');
+    if (!holder) continue; // folded: drawn from the row when it opens
+    const active = document.activeElement;
+    const inside = holder.contains(active);
+    clear(holder);
+    add(holder, [blockRow(rep)]);
+    if (inside || (rep.id === reportId && active === document.body)) holder.querySelector('.btn')?.focus(); // the button pressed is gone
+  }
+  if (state.reportsBusy) loadReports(); // a list on its way may have been read before this
 }
 
 /** What each takedown says before it runs and after it ran. */
@@ -2430,6 +2517,20 @@ function deleteAccountSpec(userId, name) {
       ? 'Account deleted. Its photos were not swept just now: the queued sweep and the hourly one remove them.'
       : `Account deleted. Photos removed: ${int(a.photos_removed)}. Photos left: ${int(a.photos_left)}.`),
   };
+}
+
+/** delete_account's 409 (DeleteAccountRefused): a report marked illegal imagery about the account keeps its evidence. */
+function evidenceKeptText(b) {
+  const until = typeof b?.kept_until === 'string' && Number.isFinite(Date.parse(b.kept_until)) ? dateYear(b.kept_until) : null;
+  return [
+    'Not deleted.',
+    // no date yet while no such report has been closed
+    until
+      ? `A report marked illegal imagery about this account keeps its evidence until ${until}. Delete the account only after that.`
+      : 'A report marked illegal imagery about this account keeps its evidence.',
+    b?.held === true && 'The report is on legal hold: delete the account only after the hold is lifted.',
+    b?.open === true && 'A report is still open: its 13 months start when it is closed.',
+  ].filter(Boolean).join(' ');
 }
 
 const HOLD_NOTE = 'Who asked, and their reference (for example the police department and case number)';
@@ -2543,6 +2644,7 @@ function confirmPanel(spec) {
     const body = spec.send(values);
     const typedNote = noteBox.value.trim();
     if (typedNote) body.note = typedNote;
+    let kept = false; // refused while evidence is kept: what is typed stays, and only typing arms the button again
     panel.sending = true;
     panel.keep();
     panel.lock(true);
@@ -2560,8 +2662,12 @@ function confirmPanel(spec) {
         return;
       }
       if (e.status === 404 && e.code === 'not_found') msg.textContent = 'Already gone.';
-      else if (e.status === 403) msg.textContent = 'Not allowed for this account.';
-      else {
+      else if (e.status === 403) msg.textContent = spec.refused ?? 'Not allowed for this account.';
+      else if (e.status === 409 && e.code === 'evidence_kept') {
+        kept = true;
+        msg.classList.add('is-error');
+        msg.textContent = evidenceKeptText(e.body);
+      } else {
         msg.classList.add('is-error');
         msg.textContent = e.status === 0 || e.status >= 500
           ? `The server did not confirm it (${errorText(e)}). Check before you try again.`
@@ -2570,7 +2676,7 @@ function confirmPanel(spec) {
     } finally {
       panel.sending = false;
       panel.lock(false);
-      go.disabled = !matched();
+      go.disabled = kept || !matched();
       cancel.disabled = false;
     }
   });
@@ -2587,7 +2693,7 @@ function confirmPanel(spec) {
 
 // docs/claude/moderation.md in glug-app, "IF A REPORT MAY BE ILLEGAL IMAGERY", word for word (the five steps in plain
 // words, fix series S3e, 22 Dec 2026; steps 2 and 3 revised 23 Dec 2026, fix series prompt 2: 13 months, the legal
-// hold, Mark open; the technical notes stay in that file). A string is text, ['b', text] bold,
+// hold, Mark open; step 4 revised 24 Dec 2026: Block account; the technical notes stay in that file). A string is text, ['b', text] bold,
 // ['a', url] a link.
 const ILLEGAL_HEAD = 'If a report may be illegal imagery (child sexual abuse material): read this first';
 const ILLEGAL_INTRO = 'This is an operating checklist for the two founders, not legal advice. When in doubt, stop after step 2 and call a lawyer before anything else.';
@@ -2595,7 +2701,7 @@ const ILLEGAL_STEPS = [
   [['b', "Do not copy, download, screenshot, forward or show the image to anyone"], ", Glug's team included, and look at it no longer than it takes to decide. Do not ask the person who reported it for more. Do not tell the reported person."],
   [['b', "Preserve it."], " In /admin, open the report and close it with \"Illegal imagery\" ticked. Glug then keeps its record of what was reported and its private copy of the photo for 13 months after the report was last closed, and deletes them after that (every other closed report loses them 90 days after it is closed). US law (18 U.S.C. § 2258A, as amended by the REPORT Act of 2024) asks a provider to keep what it reported for one year from its report to NCMEC (step 3), which comes after this close: do not delete the report, the evidence or the account's records by hand meanwhile. If law enforcement asks Glug to keep them longer, put the report on legal hold in /admin: a report on legal hold keeps everything until a founder lifts the hold."],
   [['b', "Report it to NCMEC's CyberTipline"], ", as soon as reasonably possible: ", ['a', CYBERTIPLINE], " (or 1-800-843-5678). A provider in the US that learns of apparent child sexual abuse material on its service must report it there (18 U.S.C. § 2258A). Give what the report and its evidence say (the account's id, the display name, when the photo was set, when it was reported). Then put the CyberTipline report number on the report: a closed report has no note field, so in /admin press Mark open, then close the report again with \"Illegal imagery\" ticked and the number in the note. Opening it again keeps its record of what was reported, its private copy of the photo and its mark, and the 13 months of step 2 start again from this close."],
-  [['b', "Then remove it from the app"], ": in /admin, take the profile photo down (Glug makes its private copy first, then takes the photo off the profile and deletes it; if the file cannot be deleted at once, Glug deletes it within the hour, or press Remove again), and delete the account if it should go (Delete account). Removal comes after preservation, never before: the private copy is what was reported."],
+  [['b', "Then remove it from the app"], ": in /admin, take the profile photo down (Glug makes its private copy first, then takes the photo off the profile and deletes it; if the file cannot be deleted at once, Glug deletes it within the hour, or press Remove again), and block the account (Block account): it can no longer sign in, and its records stay. Delete the account only after the 13 months are over and no legal hold is on the report."],
   ["If the image arrived another way than a report (a founder saw it), file a report on the person from the app first so the evidence is taken, then follow steps 2 to 4."],
 ];
 
