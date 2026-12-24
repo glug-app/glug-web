@@ -355,9 +355,11 @@ async function fixtureCall(body) {
 //   refused      accounts delete_account refuses with 403 refused (an admin's, the caller's own)
 //   sweepFails   accounts whose delete answers swept: false
 //   photos       { user id: [removed, left] }, what delete_account's sweep answers
-// A report's `evidence_photo` (fixture only) is a path that each answer signs afresh as ?token=...,
-// as the function signs a two-minute link on every reports, review_report and close_report answer.
-// `avatars` rows carry a path and hours_ago instead of a url and changed_at.
+// A report's `evidence_photo` and `evidence_thumb` (fixture only: the photo's copy and its thumbnail's, the second
+// null for a photo from before the thumbnails) are paths that each answer signs afresh as ?token=..., as the function
+// signs two-minute links on every reports, review_report and close_report answer (admin-dashboard v28).
+// `avatars` rows carry a path, a thumb_path (or null) and hours_ago instead of a url, a thumb_url and changed_at; the
+// thumb_url is signed afresh on every answer too (an hour long in the function).
 let fixtureMod = null;
 
 function fixtureModeration() {
@@ -381,11 +383,15 @@ function fixtureReportOut(row) {
   out.legal_hold_at = row.legal_hold_at ?? null;
   out.evidence_kept_until = fixtureKeptUntil(row);
   delete out.evidence_photo;
-  out.evidence_photo_url = typeof row.evidence_photo === 'string' && row.evidence_purged !== true
-    ? `${row.evidence_photo.startsWith('/') ? location.origin : ''}${row.evidence_photo}?token=${crypto.randomUUID()}`
-    : null;
+  delete out.evidence_thumb;
+  const hasCopy = typeof row.evidence_photo === 'string' && row.evidence_purged !== true; // the thumbnail's copy goes with the photo's
+  out.evidence_photo_url = hasCopy ? fixtureSigned(row.evidence_photo) : null;
+  out.evidence_thumb_url = hasCopy && typeof row.evidence_thumb === 'string' ? fixtureSigned(row.evidence_thumb) : null;
   return out;
 }
+
+/** A fixture path as the function's signed link: this page's own origin for a local path, and a new token each time. */
+const fixtureSigned = (path) => `${path.startsWith('/') ? location.origin : ''}${path}?token=${crypto.randomUUID()}`;
 
 /** glug-app's evidenceKeptUntil (_shared/reportEvidence.ts): null while the report is open, held, purged or holds no
  *  evidence; else its last close plus 90 days, or plus 13 calendar months (the day held to the month's end) for
@@ -491,6 +497,7 @@ function fixtureAvatars(b) {
       user_id: a.user_id,
       display_name: a.display_name,
       url: `${a.path.startsWith('/') ? location.origin : ''}${a.path}`,
+      thumb_url: typeof a.thumb_path === 'string' ? fixtureSigned(a.thumb_path) : null,
       changed_at: new Date(now - a.hours_ago * 3600000).toISOString(),
       is_test: a.is_test === true,
     }));
@@ -952,6 +959,7 @@ async function loadAvatars() {
   try {
     const answer = await call({ action: 'avatars', days: AVATAR_DAYS });
     if (seq !== avatarsSeq) return;
+    takeThumbs(answer); // each small photo's hour-long link is used now and not kept
     state.avatars = answer;
   } catch (e) {
     if (e instanceof SignedOut || seq !== avatarsSeq) return;
@@ -987,6 +995,7 @@ function teardown() {
   destroyCharts();
   stopEvents();
   releasePhotos();
+  dropThumbs();
   shell = {};
   clear(root);
 }
@@ -1904,10 +1913,13 @@ function writeReportsSummary() {
     `${counts.join(', ')}. Showing ${r.filter === 'all' ? 'every report' : 'open reports'}, newest first.`;
 }
 
-/** A report as the page keeps it. Every answer that carries reports signs each evidence photo for
- *  two minutes; the page drops those links at once and asks for a fresh one when a report opens. */
+/** A report as the page keeps it. Every answer that carries reports signs each evidence photo, and its small copy, for
+ *  two minutes; the page drops those links at once and asks for fresh ones when a report opens. */
 function keepReport(r) {
-  if (r !== null && typeof r === 'object') delete r.evidence_photo_url;
+  if (r !== null && typeof r === 'object') {
+    delete r.evidence_photo_url;
+    delete r.evidence_thumb_url;
+  }
   return r;
 }
 
@@ -2069,22 +2081,26 @@ function evidencePhoto(rep, ev) {
   return holder;
 }
 
-/** Asks the server for a fresh two-minute link, fetches the photo with it and draws it in `holder`.
- *  The link lives only in this call: never in the page, a link, a download name, the console or
- *  storage. Closing the report releases the photo (see the photos section below). A photo that
- *  cannot load says so once: drawn again (the switch, Refresh, Open/All), its report shows the same
- *  words and asks nothing. Only its Try again asks again, for this report alone. */
+/** Asks the server for fresh two-minute links, fetches the photo with its own and draws it in `holder`. When the
+ *  report also kept the photo's small copy (its thumbnail, what every list's circle drew: admin-dashboard v28), that
+ *  copy is fetched with its link at the same time and both are shown side by side, each named; without one the photo
+ *  is shown alone, as before. The links live only in this call: never in the page, a link, a download name, the
+ *  console or storage. Closing the report releases both photos (see the photos section below). A photo that cannot
+ *  load says so once: drawn again (the switch, Refresh, Open/All), its report shows the same words and asks nothing.
+ *  Only its Try again asks again, for this report alone. A small copy that alone did not load says so in its own
+ *  square beside the photo; its Try again, or any redraw, asks for both again. */
 async function showEvidencePhoto(rep, holder) {
   const test = state.reportsTest ?? state.includeTest; // asked like the list this report was drawn from
+  const again = () => {
+    state.photoFails.delete(rep.id);
+    showEvidencePhoto(rep, holder);
+  };
   const say = (text, retry) => {
     if (!holder.isConnected && holder.firstChild) return; // the report was closed meanwhile
     releasePhotos(holder);
     clear(holder);
     add(holder, [el('span', { class: 'muted' }, text),
-      retry && [' ', el('button', { class: 'link-btn', type: 'button', onclick: () => {
-        state.photoFails.delete(rep.id);
-        showEvidencePhoto(rep, holder);
-      } }, 'Try again')]]);
+      retry && [' ', el('button', { class: 'link-btn', type: 'button', onclick: again }, 'Try again')]]);
   };
   const fail = (text, retry = true) => {
     if (!holder.isConnected) return; // closed or drawn again meanwhile: the answer is not this card's
@@ -2097,9 +2113,9 @@ async function showEvidencePhoto(rep, holder) {
     return;
   }
   say('Loading the photo');
-  let url;
+  let links;
   try {
-    url = await freshPhotoUrl(rep.id, rep.reviewed_at === null, test);
+    links = await freshPhotoUrls(rep.id, rep.reviewed_at === null, test);
   } catch (e) {
     if (e instanceof SignedOut) return;
     if (e.status === 403) {
@@ -2110,43 +2126,55 @@ async function showEvidencePhoto(rep, holder) {
     return;
   }
   if (!holder.isConnected) return;
-  if (url === PRESERVED) {
+  if (links === PRESERVED) {
     fail('Preserved, and not shown here.', false); // marked illegal imagery since this card was drawn: never loaded again
     return;
   }
-  if (url === undefined) {
+  if (links === undefined) {
     fail('The server no longer lists this report, so its photo cannot be shown.');
     return;
   }
-  if (!photoUrlOk(url)) {
+  if (!photoUrlOk(links.photo)) {
     fail('The private copy of the photo is not ready yet.');
     return;
   }
   const photo = newPhoto('evidence-img', 'The reported profile photo', holder);
-  let drawn;
-  try {
-    drawn = await loadPhoto(photo, url, EVIDENCE_BOX, false);
-  } catch {
+  // its small copy, drawn the size of a listed photo and released with the photo (both have `holder` as their home)
+  const small = photoUrlOk(links.thumb) ? newPhoto('evidence-img', 'The reported small photo', holder) : null;
+  const [big, little] = await Promise.allSettled([
+    loadPhoto(photo, links.photo, EVIDENCE_BOX, false),
+    small && loadPhoto(small, links.thumb, AVATAR_BOX, false),
+  ]);
+  if (big.status === 'rejected') {
     if (photos.has(photo)) fail('The photo did not load.');
     return;
   }
-  if (!drawn) return; // released: the report was closed meanwhile
+  if (!big.value) return; // released: the report was closed meanwhile, and its small copy with it
   if (!holder.isConnected) {
     releasePhoto(photo);
+    if (small) releasePhoto(small);
     return;
   }
   clear(holder);
-  holder.append(photo.canvas);
+  if (!small) {
+    holder.append(photo.canvas);
+    return;
+  }
+  const smallDrawn = little.status === 'fulfilled' && little.value === true;
+  if (!smallDrawn) releasePhoto(small);
+  holder.append(el('div', { class: 'photo-pair' },
+    photoFigure(photo.canvas, PHOTO_LABEL),
+    photoFigure(smallDrawn ? small.canvas : failedSquare(again), SMALL_LABEL, true)));
 }
 
 const photoAsks = new Map(); // "filter include_test" -> the reports answer in flight, shared by the reports opened together
-const PRESERVED = Symbol('preserved'); // the fresh row says illegal imagery: the photo is never loaded
+const PRESERVED = Symbol('preserved'); // the fresh row says illegal imagery: neither the photo nor its small copy is loaded
 
-/** The evidence photo's link from a fresh `reports` answer asked like the list on screen (its include_test), which is
- *  then dropped: the link, null when the report has none, PRESERVED when the fresh row is marked illegal imagery, or
- *  undefined when no answer holds the report. An open report is in the "open" list (or in "all" if it was closed
- *  meanwhile); a closed one in "all" (the newest 200). */
-async function freshPhotoUrl(id, open, includeTest) {
+/** The evidence photo's links from a fresh `reports` answer asked like the list on screen (its include_test), which is
+ *  then dropped: { photo, thumb }, each a link or null (the report has no photo copy, or its photo has no small copy),
+ *  PRESERVED when the fresh row is marked illegal imagery, or undefined when no answer holds the report. An open
+ *  report is in the "open" list (or in "all" if it was closed meanwhile); a closed one in "all" (the newest 200). */
+async function freshPhotoUrls(id, open, includeTest) {
   for (const filter of open ? ['open', 'all'] : ['all']) {
     const key = `${filter} ${includeTest}`;
     let ask = photoAsks.get(key);
@@ -2162,7 +2190,8 @@ async function freshPhotoUrl(id, open, includeTest) {
     const row = Array.isArray(answer?.reports) ? answer.reports.find((r) => r?.id === id) : undefined;
     if (row) {
       if (row.illegal_imagery === true) return PRESERVED;
-      return typeof row.evidence_photo_url === 'string' ? row.evidence_photo_url : null;
+      const link = (v) => (typeof v === 'string' ? v : null);
+      return { photo: link(row.evidence_photo_url), thumb: link(row.evidence_thumb_url) };
     }
   }
   return undefined;
@@ -2187,10 +2216,16 @@ function photoUrlOk(url) {
 // with no cookies and no referrer, and drawn on a canvas straight from the fetched bytes: no blob:
 // or data: link is made. A photo is released, its fetch stopped and its pixels cleared, when its
 // report closes, when its list is drawn again and when the list leaves the screen (another view,
-// a sign-out).
+// a sign-out). A listed photo's small copy is fetched once, when its list arrives, because its link
+// lasts an hour: its canvases are released the same way, and its bytes stay until the next list or
+// a sign-out (see the new profile photos below).
 
 const EVIDENCE_BOX = 256; // CSS pixels, the evidence photo's square (16rem): the whole photo inside it
-const AVATAR_BOX = 96; // CSS pixels, a listed photo's square (6rem): filled by the photo's middle
+const AVATAR_BOX = 96; // CSS pixels, a listed photo's square (6rem): filled by the photo's middle; a small copy's too
+// The names a photo and its small copy (the thumbnail lists draw) carry when both are shown: in a report's evidence
+// and in the new profile photos. A photo shown alone keeps its old place and names.
+const PHOTO_LABEL = 'Photo (as shown on the profile)';
+const SMALL_LABEL = 'Small photo (as shown in lists)';
 const photos = new Set(); // every photo on the page, loading or drawn: { canvas, home, stop }
 const photoStarts = new WeakMap(); // a listed photo's canvas -> what starts its fetch
 let photoSight = null; // starts a listed photo's fetch when it nears the screen
@@ -2212,9 +2247,7 @@ async function loadPhoto(photo, url, box, fill) {
   photo.stop = stop;
   let bitmap;
   try {
-    const res = await fetch(url, { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', mode: 'cors', signal: stop.signal });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    bitmap = await createImageBitmap(await res.blob());
+    bitmap = await createImageBitmap(await fetchPhoto(url, stop.signal));
   } catch (e) {
     if (stop.signal.aborted) return false;
     throw e;
@@ -2228,6 +2261,40 @@ async function loadPhoto(photo, url, box, fill) {
   } finally {
     bitmap.close();
   }
+}
+
+/** A photo's bytes: never from or into the browser's cache, with no cookies and no referrer. Throws on an error
+ *  status or a refused fetch. */
+async function fetchPhoto(url, signal) {
+  const res = await fetch(url, { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', mode: 'cors', signal });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.blob();
+}
+
+/** Draws bytes fetched before (a listed photo's small copy): true once drawn, false if the photo was released
+ *  meanwhile. Throws on bytes that do not decode. */
+async function drawPhoto(photo, blob, box, fill) {
+  if (!photos.has(photo)) return false;
+  const bitmap = await createImageBitmap(blob);
+  try {
+    if (!photos.has(photo)) return false;
+    paint(photo.canvas, bitmap, box, fill);
+    return true;
+  } finally {
+    bitmap.close();
+  }
+}
+
+/** A photo shown beside its small copy, with its name under it. */
+function photoFigure(content, label, small = false) {
+  return el('figure', { class: cls('photo-figure', small && 'is-small') }, content, el('figcaption', { class: 'photo-caption' }, label));
+}
+
+/** A small photo's square when the photo did not load, with a way to try again. */
+function failedSquare(retry) {
+  return el('div', { class: 'avatar-img avatar-failed' },
+    el('span', { class: 'muted' }, 'The photo did not load.'), ' ',
+    el('button', { class: 'link-btn', type: 'button', onclick: retry }, 'Try again'));
 }
 
 /** Draws the bitmap on a square canvas `box` CSS pixels wide, at the screen's pixel density:
@@ -2726,16 +2793,29 @@ function drawAvatars() {
   refocus(typing, holder);
 }
 
+/** A row of the list: its photo, and beside it the photo's small copy when the list brought one (both named), then
+ *  who set it and when, and Remove photo. A row without a small copy looks as it did before. */
 function avatarItem(x) {
   const pic = el('div', { class: 'avatar-pic' });
-  if (photoUrlOk(x.url)) showListedPhoto(pic, x.url);
-  else pic.append(el('span', { class: 'muted' }, NA));
+  const small = thumbs.get(thumbKey(x));
+  if (small) {
+    const photoSlot = el('div', {});
+    const smallSlot = el('div', {});
+    pic.append(el('div', { class: 'photo-pair' }, photoFigure(photoSlot, PHOTO_LABEL, true), photoFigure(smallSlot, SMALL_LABEL, true)));
+    listedPhoto(photoSlot, x.url);
+    showSmallPhoto(smallSlot, small);
+  } else listedPhoto(pic, x.url);
   const name = textOf(x.display_name);
-  return el('li', { class: 'avatar' }, pic,
+  return el('li', { class: cls('avatar', small && 'has-thumb') }, pic,
     el('div', { class: 'avatar-text' },
       el('p', { class: 'avatar-name' }, name ?? 'No name', x.is_test === true && [' ', el('span', { class: 'chip' }, 'test account')]),
       el('p', { class: 'avatar-when' }, `Set ${stamp(x.changed_at)}`),
       isId(x.user_id) && actionRow([{ ...takedownSpec('remove_avatar', x.user_id, undefined), label: 'Remove photo' }], `avatar:${x.user_id}:${x.url}`)));
+}
+
+function listedPhoto(slot, url) {
+  if (photoUrlOk(url)) showListedPhoto(slot, url);
+  else slot.append(el('span', { class: 'muted' }, NA));
 }
 
 /** A listed photo, drawn once it nears the screen. If it does not load, its square says so. */
@@ -2749,10 +2829,47 @@ function showListedPhoto(pic, url) {
       if (!photos.has(photo)) return;
       releasePhoto(photo);
       clear(pic);
-      pic.append(el('div', { class: 'avatar-img avatar-failed' },
-        el('span', { class: 'muted' }, 'The photo did not load.'), ' ',
-        el('button', { class: 'link-btn', type: 'button', onclick: () => showListedPhoto(pic, url) }, 'Try again')));
+      pic.append(failedSquare(() => showListedPhoto(pic, url)));
     });
+  });
+}
+
+// Each row's small copy (its thumbnail: thumb_url, admin-dashboard v28) comes as a link signed for an hour. It is
+// used once, when the list arrives: taken out of the answer, which never keeps it, and fetched at once. Only the
+// fetched bytes stay, for every drawing of this list (the switch, a reports answer, a view change), until the next
+// list arrives (Refresh) or a sign-out. A small copy that did not load says so in its square, and its Try again asks
+// for the list again, which brings new links.
+const thumbs = new Map(); // "user id url" (each upload gets a new path, so the url names the photo) -> { stop, bytes }
+const thumbKey = (x) => `${x.user_id} ${x.url}`;
+
+function takeThumbs(answer) {
+  dropThumbs();
+  for (const x of Array.isArray(answer?.avatars) ? answer.avatars : []) {
+    if (x === null || typeof x !== 'object') continue;
+    const link = x.thumb_url;
+    delete x.thumb_url;
+    if (!photoUrlOk(link)) continue; // none: a photo from before the thumbnails
+    const stop = new AbortController();
+    const bytes = fetchPhoto(link, stop.signal);
+    bytes.catch(() => {}); // said in its square when drawn, and nowhere else
+    thumbs.set(thumbKey(x), { stop, bytes });
+  }
+}
+
+function dropThumbs() {
+  for (const t of thumbs.values()) t.stop.abort();
+  thumbs.clear();
+}
+
+/** A row's small copy, drawn from the bytes fetched when the list arrived; drawn again with the list, never asked again. */
+function showSmallPhoto(slot, small) {
+  const photo = newPhoto('avatar-img', 'Small profile photo');
+  slot.append(photo.canvas);
+  small.bytes.then((blob) => drawPhoto(photo, blob, AVATAR_BOX, true)).catch(() => {
+    if (!photos.has(photo)) return;
+    releasePhoto(photo);
+    clear(slot);
+    slot.append(failedSquare(() => loadAvatars()));
   });
 }
 
