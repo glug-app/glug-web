@@ -73,6 +73,8 @@ const state = {
   avatarsError: null,
   events: eventsChoices(), // the Events view's mode and filters, kept while signed in
   view: DEFAULT_VIEW,
+  home: DEFAULT_VIEW, // the view of an address that names none: Reports when one was open at the sign-in (see settleHome)
+  homeOpen: false, // true from the sign-in until the first answer to the reports read, or until a view is chosen
   ranges: new Map(), // chart id -> '7' | '30' | '90' | 'all', kept across refreshes
   tables: new Map(), // table id -> { key, dir, query }, kept across refreshes
 };
@@ -224,6 +226,16 @@ function stamp(iso, withZone = false) {
   return (withZone ? stampZoneFormat : stampFormat).format(new Date(t));
 }
 
+const stampYearFormat = new Intl.DateTimeFormat('en-US', {
+  timeZone: TZ, month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+});
+
+/** The same with its year and zone, for a time that is read again a year later or given to someone outside Glug. */
+function stampYear(iso) {
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? stampYearFormat.format(t) : NA;
+}
+
 function addDays(d, n) {
   return new Date(Date.parse(`${d}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
 }
@@ -362,6 +374,8 @@ async function fixtureCall(body) {
 // A report's `evidence_photo` and `evidence_thumb` (fixture only: the photo's copy and its thumbnail's, the second
 // null for a photo from before the thumbnails) are paths that each answer signs afresh as ?token=..., as the function
 // signs two-minute links on every reports, review_report and close_report answer (admin-dashboard v28).
+// A report's `target_account` is what marking it illegal imagery keeps about the account (TargetAccount); like the function,
+// the fixture sends it only once the report is marked. Its rows hold every last_sign_in_ip_from and lookup, invented.
 // `avatars` rows carry a path, a thumb_path (or null) and hours_ago instead of a url, a thumb_url and changed_at; the
 // thumb_url is signed afresh on every answer too (an hour long in the function).
 let fixtureMod = null;
@@ -390,6 +404,7 @@ function fixtureReportOut(row) {
   const mod = fixtureModeration();
   const account = reportAccount(row);
   out.target_blocked = account === null || mod.deleted.has(account) ? null : mod.blocked.has(account);
+  out.target_account = row.illegal_imagery === true && row.evidence_purged !== true ? row.target_account ?? null : null;
   delete out.evidence_photo;
   delete out.evidence_thumb;
   const hasCopy = typeof row.evidence_photo === 'string' && row.evidence_purged !== true; // the thumbnail's copy goes with the photo's
@@ -481,7 +496,10 @@ function fixtureCloseReport(b) {
   if (b.illegal !== undefined && typeof b.illegal !== 'boolean') throw new ApiError(400, 'invalid_illegal');
   const row = fixture.reports.reports.find((r) => r.id === b.report_id);
   if (!row) throw new ApiError(404, 'report_not_found');
-  if (b.illegal === true) row.illegal_imagery = true;
+  if (b.illegal === true) {
+    row.illegal_imagery = true;
+    if (row.target_account) row.target_account.taken_at ??= new Date().toISOString();
+  }
   row.reviewed_at = new Date().toISOString();
   row.reviewer_name = fixture.whoami.display_name;
   row.review_note = typeof b.note === 'string' && b.note.trim() ? b.note.trim() : null;
@@ -901,6 +919,8 @@ async function startDashboard() {
     return;
   }
   state.me = me;
+  state.home = DEFAULT_VIEW;
+  state.homeOpen = hashView() === null;
   buildShell();
   route();
   refresh();
@@ -949,6 +969,7 @@ async function loadMetrics() {
 async function loadReports() {
   const seq = ++reportsSeq;
   const includeTest = state.includeTest;
+  let move = false;
   state.reportsBusy = true;
   state.reportsError = null;
   updateChrome();
@@ -958,6 +979,7 @@ async function loadReports() {
     if (Array.isArray(answer?.reports)) answer.reports.forEach(keepReport);
     state.reports = answer;
     state.reportsTest = includeTest;
+    move = settleHome(answer);
   } catch (e) {
     if (e instanceof SignedOut || seq !== reportsSeq) return;
     if (e.status === 403) {
@@ -972,7 +994,8 @@ async function loadReports() {
   }
   if (!shell.main) return;
   updateChrome();
-  if (currentView().data === 'reports') renderView();
+  if (move) route();
+  else if (currentView().data === 'reports') renderView();
 }
 
 /** The profile photos set in the last 30 days, for the list under Reports. */
@@ -1082,10 +1105,28 @@ function currentView() {
   return VIEWS.find((v) => v.id === state.view) ?? VIEWS[1];
 }
 
-function route() {
+/** The view the address names, or null. */
+function hashView() {
   const id = location.hash.slice(1);
+  return VIEWS.some((v) => v.id === id) ? id : null;
+}
+
+/** /admin opens on Reports while at least one report is open (the founders' alert opens the bare address), else on
+ *  Overview. Decided once, by the first answer to the reports read after the sign-in, and only while no view was
+ *  named or chosen. The address stays bare, so a reload decides afresh. True when the page has to move. */
+function settleHome(answer) {
+  if (!state.homeOpen) return false;
+  state.homeOpen = false;
+  if (!(answer?.open_count > 0)) return false;
+  state.home = 'reports';
+  return true;
+}
+
+function route() {
+  const named = hashView();
   const was = state.view;
-  state.view = VIEWS.some((v) => v.id === id) ? id : DEFAULT_VIEW;
+  if (named) state.homeOpen = false; // a view was named or chosen: the first reports answer moves nobody
+  state.view = named ?? state.home;
   // Leaving a view closes and empties its Delete account, Block and Unblock confirms, so a typed name and an armed
   // button never wait for the way back. A redraw inside the view keeps them, and so does one still on its way, until
   // it answers.
@@ -2051,7 +2092,7 @@ function reportCard(rep) {
 }
 
 function reportMore(rep, node) {
-  return [evidenceBlock(rep), takedownBlock(rep), rep.reviewed_at === null && closeForm(rep, node)];
+  return [evidenceBlock(rep), accountBlock(rep), takedownBlock(rep), rep.reviewed_at === null && closeForm(rep, node)];
 }
 
 // ── A report's evidence: what it named when it was filed ───────────────────
@@ -2101,6 +2142,52 @@ function evidenceBlock(rep) {
     default:
       return shownPart(el('p', { class: 'muted' }, 'The page does not know this kind of copy.'));
   }
+}
+
+// ── Who the account was ────────────────────────────────────────────────────
+//
+// A report marked illegal imagery keeps who the account it is about was (admin-dashboard v34, TargetAccount): what step 3
+// above the reports asks the founders to give NCMEC. It is shown here alone, under that report's evidence: never in
+// another view, the console or a notice.
+
+/** By last_sign_in_ip_from: where the address came from, or why there is none. */
+const ACCOUNT_IP_LINES = {
+  sign_in: 'Where its last sign-in still open came from.',
+  token_refresh: "Where its last sign-in still open was last refreshed from (the app refreshes a sign-in about every hour while it's used).",
+  no_session: 'Not known: the account had signed out on every phone, or was blocked, before Illegal imagery was ticked.',
+  no_address: 'Not known: its last sign-in holds no internet address.',
+  account_deleted: 'Not known: the account was deleted before Illegal imagery was ticked, and Glug keeps no internet address after that.',
+};
+/** By lookup, when the account itself was not read. */
+const ACCOUNT_LOOKUP_LINES = {
+  sign_in_records: 'The account was deleted before Illegal imagery was ticked. These come from its sign-in records, which keep no internet address.',
+  nothing: 'The account was deleted before Illegal imagery was ticked, and its sign-in records hold nothing of it.',
+  no_account_id: 'This report names no account.',
+};
+const accountLookupError = (code) => `Couldn't read who the account was (${code ?? 'no code'}). Mark the report open, then close it again with Illegal imagery ticked to try again.`;
+
+function accountBlock(rep) {
+  const a = rep.illegal_imagery === true && rep.target_account !== null && typeof rep.target_account === 'object' ? rep.target_account : null;
+  if (!a) return null;
+  const unknown = 'Not known';
+  const time = (v) => (Number.isFinite(Date.parse(v)) ? stampYear(v) : null);
+  const ip = shown(a.last_sign_in_ip);
+  const ipAt = time(a.last_sign_in_ip_at);
+  const ipLine = Object.hasOwn(ACCOUNT_IP_LINES, a.last_sign_in_ip_from) ? ACCOUNT_IP_LINES[a.last_sign_in_ip_from] : null;
+  const line = a.lookup === 'error'
+    ? accountLookupError(shown(a.error))
+    : Object.hasOwn(ACCOUNT_LOOKUP_LINES, a.lookup) ? ACCOUNT_LOOKUP_LINES[a.lookup] : null;
+  return el('div', { class: 'report-part report-account' }, subTitle('Who the account was'),
+    field('Account id', shown(a.user_id) ? el('span', { class: 'mono' }, a.user_id) : unknown),
+    field('Phone number', shown(a.phone) ?? unknown),
+    field('Email', shown(a.email) ?? unknown),
+    field('Account made', time(a.created_at) ?? unknown),
+    field('Last sign-in', time(a.last_sign_in_at) ?? unknown),
+    field('Internet address, if known',
+      el('span', {}, ip ? (ipAt ? `${ip} at ${ipAt}` : ip) : unknown),
+      ipLine && el('span', { class: 'target-meta' }, ipLine)),
+    field('Kept', time(a.taken_at) ?? unknown),
+    line && el('p', { class: 'muted' }, line));
 }
 
 /** A report marked illegal imagery never loads its photo again (the first of the five steps). */
@@ -2693,14 +2780,14 @@ function confirmPanel(spec) {
 
 // docs/claude/moderation.md in glug-app, "IF A REPORT MAY BE ILLEGAL IMAGERY", word for word (the five steps in plain
 // words, fix series S3e, 22 Dec 2026; steps 2 and 3 revised 23 Dec 2026, fix series prompt 2: 13 months, the legal
-// hold, Mark open; step 4 revised 24 Dec 2026: Block account; the technical notes stay in that file). A string is text, ['b', text] bold,
+// hold, Mark open; step 4 revised 24 Dec 2026: Block account; step 3 revised 25 Dec 2026: who the account was; the technical notes stay in that file). A string is text, ['b', text] bold,
 // ['a', url] a link.
 const ILLEGAL_HEAD = 'If a report may be illegal imagery (child sexual abuse material): read this first';
 const ILLEGAL_INTRO = 'This is an operating checklist for the two founders, not legal advice. When in doubt, stop after step 2 and call a lawyer before anything else.';
 const ILLEGAL_STEPS = [
   [['b', "Do not copy, download, screenshot, forward or show the image to anyone"], ", Glug's team included, and look at it no longer than it takes to decide. Do not ask the person who reported it for more. Do not tell the reported person."],
   [['b', "Preserve it."], " In /admin, open the report and close it with \"Illegal imagery\" ticked. Glug then keeps its record of what was reported and its private copy of the photo for 13 months after the report was last closed, and deletes them after that (every other closed report loses them 90 days after it is closed). US law (18 U.S.C. § 2258A, as amended by the REPORT Act of 2024) asks a provider to keep what it reported for one year from its report to NCMEC (step 3), which comes after this close: do not delete the report, the evidence or the account's records by hand meanwhile. If law enforcement asks Glug to keep them longer, put the report on legal hold in /admin: a report on legal hold keeps everything until a founder lifts the hold."],
-  [['b', "Report it to NCMEC's CyberTipline"], ", as soon as reasonably possible: ", ['a', CYBERTIPLINE], " (or 1-800-843-5678). A provider in the US that learns of apparent child sexual abuse material on its service must report it there (18 U.S.C. § 2258A). Give what the report and its evidence say (the account's id, the display name, when the photo was set, when it was reported). Then put the CyberTipline report number on the report: a closed report has no note field, so in /admin press Mark open, then close the report again with \"Illegal imagery\" ticked and the number in the note. Opening it again keeps its record of what was reported, its private copy of the photo and its mark, and the 13 months of step 2 start again from this close."],
+  [['b', "Report it to NCMEC's CyberTipline"], ", as soon as reasonably possible: ", ['a', CYBERTIPLINE], " (or 1-800-843-5678). A provider in the US that learns of apparent child sexual abuse material on its service must report it there (18 U.S.C. § 2258A). Give what the report and its evidence say (the account's id, its phone number or email, when it was made, the time of its last sign-in and, if known, the internet address that sign-in last came from with its time, the display name, when the photo was set, when it was reported). Then put the CyberTipline report number on the report: a closed report has no note field, so in /admin press Mark open, then close the report again with \"Illegal imagery\" ticked and the number in the note. Opening it again keeps its record of what was reported, its private copy of the photo and its mark, and the 13 months of step 2 start again from this close."],
   [['b', "Then remove it from the app"], ": in /admin, take the profile photo down (Glug makes its private copy first, then takes the photo off the profile and deletes it; if the file cannot be deleted at once, Glug deletes it within the hour, or press Remove again), and block the account (Block account): it can no longer sign in, and its records stay. Delete the account only after the 13 months are over and no legal hold is on the report."],
   ["If the image arrived another way than a report (a founder saw it), file a report on the person from the app first so the evidence is taken, then follow steps 2 to 4."],
 ];
@@ -3019,7 +3106,7 @@ function viewOverview(m) {
         id: 'overview-actions', title: 'Glugs and scans per day', x: 'day', points: days,
         series: [
           { label: 'Glugs', value: (d) => d.logs },
-          { label: 'Menu scans', value: (d) => d.menuScans },
+          { label: 'Wine list scans', value: (d) => d.menuScans },
           { label: 'Bottle scans', value: (d) => d.bottleScans },
         ],
       })),
@@ -3142,7 +3229,7 @@ function viewGrowth(m) {
           { key: 'medianDaysFromSignup', label: 'Median days from sign-up', num: true, fmt: (v) => dec(v, 2) },
         ],
       }),
-      note('From the sheet, which counts profiles. Every step is measured from sign-up, and the steps come in any order: many people scan a bottle before a menu.'),
+      note('From the sheet, which counts profiles. Every step is measured from sign-up, and the steps come in any order: many people scan a bottle before a wine list.'),
       subTitle('Weekly cohorts'),
       dataTable({
         id: 'funnel-cohorts',
@@ -3151,7 +3238,7 @@ function viewGrowth(m) {
           { key: 'weekStart', label: 'Week of', fmt: day },
           { key: 'signups', label: 'Sign-ups', num: true, fmt: int },
           { key: 'onboarded', label: 'Onboarded', num: true, fmt: int },
-          { key: 'firstMenuScan', label: 'Menu scan', num: true, fmt: int },
+          { key: 'firstMenuScan', label: 'Wine list scan', num: true, fmt: int },
           { key: 'firstBottleScan', label: 'Bottle scan', num: true, fmt: int },
           { key: 'firstLog', label: 'First glug', num: true, fmt: int },
           { key: 'secondLog', label: 'Second glug', num: true, fmt: int },
@@ -3924,9 +4011,9 @@ function viewRestaurants(m) {
   const r = m.admin.restaurants;
   const lfs = r.logsFromScan;
   return [
-    intro(`A venue is a Google place on a menu scan or a glug. All figures are all time.${scopeNote(m)}`),
+    intro(`A venue is a Google place on a wine list scan or a glug. All figures are all time.${scopeNote(m)}`),
     card('Reach', tiles([
-      { label: 'Menu scans with a venue', value: share(r.menuScans.share), sub: `${int(r.menuScans.withVenue)} of ${int(r.menuScans.total)}` },
+      { label: 'Wine list scans with a venue', value: share(r.menuScans.share), sub: `${int(r.menuScans.withVenue)} of ${int(r.menuScans.total)}` },
       { label: 'Venues', value: int(r.uniqueVenues.total), sub: `${int(r.uniqueVenues.fromScans)} from scans, ${int(r.uniqueVenues.fromLogs)} from glugs` },
       { label: 'Venues scanned more than once', value: int(r.venuesScannedMoreThanOnce) },
       { label: 'Venues scanned by two or more people', value: int(r.venuesScannedByMoreThanOneUser) },
@@ -3952,7 +4039,7 @@ function viewRestaurants(m) {
           { key: 'logs', label: 'Glugs', num: true, fmt: int },
         ],
       }),
-      note('The top 20 by menu scans, then by glugs.')),
+      note('The top 20 by wine list scans, then by glugs.')),
     card('Glugs from a scan', lfs
       ? tiles([
         { label: 'Glugs saved', value: int(lfs.loggedEvents) },
@@ -3977,10 +4064,10 @@ function viewScans(m) {
   const q = m.sheet.scanQuality;
   const p = m.sheet.performance;
   return [
-    intro(`Menu scan rows from the last ${q.windowDays} days, from the sheet.${scopeNote(m)}`),
+    intro(`Wine list rows from the last ${q.windowDays} days, from the sheet.${scopeNote(m)}`),
     card('Quality',
       tiles([
-        { label: 'Menu rows', value: int(q.totalRows) },
+        { label: 'Wine list rows', value: int(q.totalRows) },
         { label: 'Resolved', value: pct(q.resolvedPct), sub: 'A catalog match or a borrowed estimate' },
         { label: 'No match', value: pct(q.noMatchPct) },
       ]),
@@ -3991,7 +4078,7 @@ function viewScans(m) {
           extra: (d) => [`Rows: ${int(d.rows)}`],
         }),
         chartCard({
-          id: 'scans-rows', title: 'Menu rows per day', x: 'day', type: 'bar', points: q.resolvedPctByDay,
+          id: 'scans-rows', title: 'Wine list rows per day', x: 'day', type: 'bar', points: q.resolvedPctByDay,
           series: [{ label: 'Rows', value: (d) => d.rows }],
         }))),
     card('Outcomes', dataTable({ id: 'scans-outcomes', rows: q.byOutcome, columns: countColumns('label', 'Outcome') })),
@@ -4042,7 +4129,7 @@ function viewScans(m) {
       ]),
       grid(2,
         chartCard({
-          id: 'perf-wall', title: 'Menu scan time per day', x: 'day', points: p.menuByDay, fmt: ms,
+          id: 'perf-wall', title: 'Wine list scan time per day', x: 'day', points: p.menuByDay, fmt: ms,
           series: [{ label: 'Median', value: (d) => d.p50WallMs }, { label: '95th percentile', value: (d) => d.p95WallMs }],
           extra: (d) => [`Scans: ${int(d.scans)}`],
         }),
@@ -4061,7 +4148,7 @@ function viewCatalog(m) {
   const gaps = m.sheet.catalogGaps;
   const yesNo = (v) => (v ? 'Yes' : 'No');
   return [
-    intro('The catalog counts approved curator wines only. A gap is a group of menu rows from the last 30 days that matched nothing, by grape, region, color and type.'),
+    intro('The catalog counts approved curator wines only. A gap is a group of wine list rows from the last 30 days that matched nothing, by grape, region, color and type.'),
     card('Catalog', tiles([
       { label: 'Catalog wines', value: int(c.curatorWines), sub: 'Approved curator wines' },
       { label: 'Scanner mints', value: int(c.scannerMints) },
@@ -4284,7 +4371,7 @@ function testersTable(rows, full) {
     },
     { key: 'signedUp', label: 'Signed up', fmt: day },
     { key: 'onboarded', label: 'Onboarded', fmt: (v) => (v ? 'Yes' : 'No'), value: (r) => (r.onboarded ? 1 : 0) },
-    { key: 'menuScans', label: 'Menu scans', num: true, fmt: int },
+    { key: 'menuScans', label: 'Wine list scans', num: true, fmt: int },
     { key: 'bottleScans', label: 'Bottle scans', num: true, fmt: int },
     { key: 'logs', label: 'Glugs', num: true, fmt: int },
     { key: 'wantToTry', label: 'Want to try', num: true, fmt: int },
