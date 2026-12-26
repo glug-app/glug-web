@@ -1134,14 +1134,14 @@ img { display: block; }
 .share-color-orange { background: var(--wine-orange); }
 
 /* Whose score it is ("Maya's match 91%"): the app's neutral Chip, ink on sand
-   with a dust border, at most 55% of the row beside a name that wraps
+   with a dust border, at most 56% of the row beside a name that wraps
    ("Someone's match 100%" is whole at 360 px). The sharer's name is cut with
    an ellipsis; the score never breaks or shrinks. */
 .share-match {
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
-  max-width: 55%;
+  max-width: 56%;
   padding: 2px 10px;
   border: 1px solid var(--dust);
   border-radius: 9999px;
