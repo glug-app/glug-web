@@ -872,6 +872,8 @@ button { font: inherit; }
 
 .legend svg { flex: none; }
 
+.legend.no-dots circle { display: none; }
+
 .chart-box { position: relative; height: 13.5rem; margin-top: 0.5rem; }
 
 .chart > .empty,

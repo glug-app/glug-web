@@ -1723,6 +1723,7 @@ const SERIES = [
   { color: 'dust', dash: [2, 3], points: true },
 ];
 const RANGES = [['7', '7d'], ['30', '30d'], ['90', '90d'], ['all', 'All']];
+const DOTS_MAX = 60; // a line with more points than this is drawn without its dots
 const RANGE_WORDS = { 7: 'last 7 days', 30: 'last 30 days', 90: 'last 90 days', all: 'all time' };
 
 function readColors() {
@@ -1779,6 +1780,20 @@ function sliceRange(points, range, x) {
   return points.filter((p) => endOf(p) >= cutoff);
 }
 
+/** The ranges that change something: one stands when it shows more points than the next shorter one. When 90d would
+ *  already show every point, All stands in its place. */
+function offeredRanges(points, x) {
+  const count = (r) => sliceRange(points, r, x).length;
+  let shown = count('7');
+  return RANGES.filter(([r]) => {
+    if (r === '7') return true;
+    const n = count(r);
+    if (n <= shown || (r === '90' && n === points.length)) return false;
+    shown = n;
+    return true;
+  });
+}
+
 function legend(series) {
   return el('ul', { class: 'legend' }, series.map((s, i) => el('li', {}, swatch(SERIES[s.style ?? i]), s.label)));
 }
@@ -1795,7 +1810,8 @@ function swatch(style) {
 }
 
 /**
- * A time-series chart with its own 7d / 30d / 90d / All switch, sliced here.
+ * A time-series chart with its own 7d / 30d / 90d / All switch, sliced here. The switch has only the ranges that change
+ * something, and is left out when one is left.
  *   x       'day' (points carry `date`) or 'week' (points carry `weekStart`)
  *   type    'line', or 'bar' for one series (a partial week is the lighter bar)
  *   series  [{ label, value(point), style? }]: style is the SERIES slot, so a
@@ -1805,11 +1821,14 @@ function swatch(style) {
  */
 function chartCard(o) {
   const { id, title, x, type = 'line', points = [], series, fmt = int, extra, percent = false, notes = [] } = o;
-  const range = state.ranges.get(id) ?? o.range ?? (x === 'day' ? '30' : 'all');
+  const ranges = offeredRanges(points, x);
+  const wanted = state.ranges.get(id) ?? o.range ?? (x === 'day' ? '30' : 'all');
+  const range = ranges.some(([r]) => r === wanted) ? wanted : ranges.at(-1)[0];
   const canvas = el('canvas', { role: 'img' });
   const box = el('div', { class: 'chart-box' }, canvas);
   const emptyNote = empty(o.emptyText ?? 'Nothing in this range.');
   emptyNote.hidden = true;
+  const key = (series.length > 1 || o.legend) && legend(series);
   let chart = null;
   let slice = [];
 
@@ -1819,6 +1838,7 @@ function chartCard(o) {
     const has = slice.some((p) => series.some((s) => isNum(s.value(p))));
     box.hidden = !has;
     emptyNote.hidden = has;
+    if (key) key.classList.toggle('no-dots', slice.length > DOTS_MAX);
     if (!has) return;
     const data = chartData(slice, x, type, series);
     if (chart) {
@@ -1834,17 +1854,18 @@ function chartCard(o) {
   return el('div', { class: 'chart' },
     el('div', { class: 'chart-head' },
       el('h3', { class: 'chart-title' }, title),
-      seg(`Range for ${title}`, RANGES, range, (r) => {
+      ranges.length > 1 && seg(`Range for ${title}`, ranges, range, (r) => {
         state.ranges.set(id, r);
         draw(r);
       })),
-    (series.length > 1 || o.legend) && legend(series),
+    key,
     box,
     emptyNote,
     notes);
 }
 
 function chartData(slice, x, type, series) {
+  const dots = slice.length <= DOTS_MAX;
   const labels = slice.map((p) => day(x === 'week' ? p.weekStart : p.date));
   const datasets = series.map((s, i) => {
     const style = SERIES[s.style ?? i];
@@ -1864,7 +1885,7 @@ function chartData(slice, x, type, series) {
     return {
       label: s.label, data, borderColor: color, backgroundColor: color, borderWidth: 2,
       borderDash: style.dash, borderCapStyle: 'round', borderJoinStyle: 'round', tension: 0, spanGaps: false, fill: false,
-      pointRadius: style.points ? 3 : 0, pointHoverRadius: 4, pointHitRadius: 10,
+      pointRadius: style.points && dots ? 3 : 0, pointHoverRadius: 4, pointHitRadius: 10,
       pointBackgroundColor: color, pointBorderColor: C.card, pointBorderWidth: style.points ? 1.5 : 1,
     };
   });
@@ -3093,7 +3114,8 @@ function overviewTile(t) {
 
 function viewOverview(m) {
   const s = m.sheet;
-  const days = s.trends.days;
+  const allDays = Array.isArray(s.trends.allDays) ? s.trends.allDays : null; // every day since the first sign-up
+  const days = allDays ?? s.trends.days;
   return [
     intro(`The figures of the glug dashboard sheet. It counts profiles, and a person is active on a day they did something in Glug: a glug, a scan, a like, a comment, a follow, a want to try or a collection add.${scopeNote(m)}`),
     card('Totals', tiles(s.overview.tiles.map(overviewTile))),
@@ -3110,7 +3132,7 @@ function viewOverview(m) {
           { label: 'Bottle scans', value: (d) => d.bottleScans },
         ],
       })),
-      note('The sheet keeps the last 30 days.')),
+      !allDays && note('The sheet keeps the last 30 days.')),
   ];
 }
 
