@@ -18,8 +18,8 @@
  *
  * States: loading (the logo and a placeholder line), visible (the card and
  * the button), private (one line and nothing about the item or the person),
- * gone (one line), error (one line; a reload retries). A path that is not a
- * well-formed UUID is gone, with no request made. A collection has no private
+ * gone (one line and a smaller one under it), error (one line; a reload
+ * retries). A path that is not a well-formed UUID is gone, with no request made. A collection has no private
  * and no gone: share-view answers visible or unavailable, and unavailable, like
  * a path that is not a well-formed UUID, is one generic page (one line, and
  * the button when there is an id) that never says whether the collection
@@ -61,11 +61,20 @@
     myCollection: 'My collection',
     rare: 'Rare',
     rated: 'Rated ',
-    percentMatch: ' percent match',
+    /* Whose score a pick shows (Adit's decision 49): "Maya's match 91%", the
+       sharer's own match, never the visitor's. The words after the name are
+       apart, so a long name is cut and the score never is: the app's
+       LINK_COPY.scan.whoseMatch (glug-app src/config/linkCopy.ts). */
+    matchRest: function (score) { return "'s match " + score + '%'; },
+    matchSpoken: function (name, score) { return name + "'s match, " + score + ' percent'; },
     privateLog: 'This glug is private',
     privateScan: 'These picks are private',
     sharedCollection: 'Someone shared a Glug collection with you.',
-    gone: 'This is no longer available.',
+    /* The app's READ_COPY.unavailable, title and lineOwn (glug-app
+       src/config/readCopy.ts). */
+    goneLog: "This glug isn't available",
+    goneScan: "This scan isn't available",
+    goneLine: 'It may have been deleted.',
     error: "Couldn't load this. Try again in a moment.",
     /* A collection's count ("1 wine", "12 wines"), the app's
        WINE_LIST_COPY.wines, and the line under a list the answer cut short. */
@@ -118,6 +127,17 @@
     button.hidden = true;
     button.removeAttribute('href');
     show(el('h1', 'tagline', sentence));
+  }
+
+  /* The item is not there: the sentence for this page's kind and, under it,
+     smaller, why that may be. */
+  function showGone(kind) {
+    button.hidden = true;
+    button.removeAttribute('href');
+    var both = el('div', 'share-gone');
+    both.appendChild(el('h1', 'tagline', kind === 'log' ? COPY.goneLog : COPY.goneScan));
+    both.appendChild(el('p', 'share-gone-line', COPY.goneLine));
+    show(both);
   }
 
   /* The Open in Glug button for a validated id: glug://<segment>/<id>. */
@@ -188,7 +208,7 @@
       case 'private':
         return showLine(link.kind === 'log' ? COPY.privateLog : COPY.privateScan);
       case 'gone':
-        return showLine(COPY.gone);
+        return showGone(link.kind);
       default:
         return showLine(COPY.error);
     }
@@ -228,10 +248,15 @@
     return circle;
   }
 
+  /* The sharer's display name, or null when the answer has none. */
+  function nameOf(sharer) {
+    return sharer && typeof sharer === 'object' ? str(sharer.name) : null;
+  }
+
   /* The card's head: the sharer and the logo. */
   function header(sharer) {
     var s = sharer && typeof sharer === 'object' ? sharer : {};
-    var name = str(s.name);
+    var name = nameOf(s);
     var head = el('div', 'share-card-head');
     var person = el('div', 'share-person');
     person.appendChild(avatar(name, s.avatar_url));
@@ -471,7 +496,19 @@
     return false;
   }
 
-  function pickRow(pick) {
+  /* "Maya's match 91%": the app's neutral Chip (sand, ink), never the bordeaux
+     pill, which in the app is the viewer's own match. The name is cut with an
+     ellipsis; the words after it never break or shrink. */
+  function whoseMatch(name, match) {
+    var pill = el('span', 'share-match');
+    pill.setAttribute('role', 'img');
+    pill.setAttribute('aria-label', COPY.matchSpoken(name, match));
+    pill.appendChild(el('span', 'share-match-name', name));
+    pill.appendChild(el('span', 'share-match-rest', COPY.matchRest(match)));
+    return pill;
+  }
+
+  function pickRow(pick, sharerName) {
     var row = el('li', 'share-pick');
     var column = el('div', 'share-pick-text');
     var producerLine = el('span', 'share-pick-producer-line');
@@ -484,11 +521,7 @@
     column.appendChild(wineLine('share-pick-name', name || COPY.unknownWine, vintageOf(pick.vintage)));
     row.appendChild(column);
     if (typeof pick.match === 'number' && isFinite(pick.match)) {
-      var match = Math.round(pick.match);
-      var pill = el('span', 'share-match', match + '% match');
-      pill.setAttribute('role', 'img');
-      pill.setAttribute('aria-label', match + COPY.percentMatch);
-      row.appendChild(pill);
+      row.appendChild(whoseMatch(sharerName, Math.round(pick.match)));
     }
     return row;
   }
@@ -509,9 +542,10 @@
     card.appendChild(main);
 
     var list = el('ul', 'share-picks');
+    var sharerName = nameOf(sharer) || COPY.unknownName;
     var picks = Array.isArray(scan.picks) ? scan.picks.slice(0, 3) : [];
     picks.forEach(function (pick) {
-      if (pick && typeof pick === 'object') list.appendChild(pickRow(pick));
+      if (pick && typeof pick === 'object') list.appendChild(pickRow(pick, sharerName));
     });
     if (list.firstChild) card.appendChild(list);
     return card;
@@ -603,7 +637,7 @@
     // A collection's page says the same for a path with no well-formed id as
     // for any it may not show, with no button: there is no id to open.
     if (pageKind === 'collection') showCollectionGeneric(null);
-    else showLine(COPY.gone);
+    else showGone(pageKind);
     return;
   }
   load(link);
