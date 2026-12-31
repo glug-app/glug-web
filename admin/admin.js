@@ -4317,8 +4317,10 @@ function viewLogging(m) {
 // metrics' people (ADMIN_DASHBOARD.md 6.5, admin-dashboard v7): one row per person with a
 // profile, in the server's order (people seen in the app first, the most recent first). Each
 // carries the sheet's Testers columns, the platform, version, build and channel of their newest
-// app event whatever the Builds choice (the 1.0 builds send none), and their taste sentence with
-// its whole history (glug-app docs/architecture/TASTE_SENTENCE_HISTORY_PLAN.md). An answer
+// app event whatever the Builds choice (the 1.0 builds send none), their taste sentence with
+// its whole history (glug-app docs/architecture/TASTE_SENTENCE_HISTORY_PLAN.md), and, since v38,
+// who told them about Glug: toldBy, the name of the person they named at sign-up (or null), and
+// brought, how many people named them, both only among the people the answer lists. An answer
 // without people (a server before v7) gets the sheet's 50 testers instead.
 
 const NO_EVENTS_HINT = '1.0 or not opened since updating';
@@ -4378,12 +4380,12 @@ function viewTesters(m) {
   return [
     intro(`Everyone with a profile, ${plural(rows.length, 'person', 'people')}, the most recently seen first. Last active is the last day they did something in Glug: a glug, a scan, a like, a comment, a follow, a want to try or a collection add. Tap a row for the history of that person's taste sentence. The opened row also has Delete account.${scopeNote(m)}`),
     card(null, testersTable(rows, true),
-      note("Platform, Version and Last seen in app come from each person's newest app event, whatever the Builds choice. Sentence changes counts the changes made since recording began, with a Feed card or without, and leaves out the starting point and the reconstructed sentences.")),
+      note("Platform, Version and Last seen in app come from each person's newest app event, whatever the Builds choice. Sentence changes counts the changes made since recording began, with a Feed card or without, and leaves out the starting point and the reconstructed sentences. Told by is the person someone named at sign-up as having told them about Glug, and Friends brought counts how many people named that person.")),
   ];
 }
 
-/** The Testers table: the sheet's columns, and with `full` (rows from people) the version and
- *  sentence columns, each row opening to the sentence history. */
+/** The Testers table: the sheet's columns, and with `full` (rows from people) who told
+ *  them about Glug and the version and sentence columns, each row opening to the sentence history. */
 function testersTable(rows, full) {
   const ran = (p) => typeof p.lastSeen === 'string' && p.lastSeen !== ''; // lastSeen is null only for a person with no events
   const columns = [
@@ -4393,6 +4395,10 @@ function testersTable(rows, full) {
     },
     { key: 'signedUp', label: 'Signed up', fmt: day },
     { key: 'onboarded', label: 'Onboarded', fmt: (v) => (v ? 'Yes' : 'No'), value: (r) => (r.onboarded ? 1 : 0) },
+    ...(full ? [
+      { key: 'toldBy', label: 'Told by', value: (p) => textOf(p.toldBy) },
+      { key: 'brought', label: 'Friends brought', num: true, fmt: int },
+    ] : []),
     { key: 'menuScans', label: 'Wine list scans', num: true, fmt: int },
     { key: 'bottleScans', label: 'Bottle scans', num: true, fmt: int },
     { key: 'logs', label: 'Glugs', num: true, fmt: int },
@@ -4438,7 +4444,8 @@ function testersTable(rows, full) {
   return dataTable({
     id: 'testers',
     rows,
-    search: (r) => `${nameOf(r) ?? 'No name'} ${r.profileColours ?? ''}`, // the name as shown, so "no name" finds the unnamed
+    // the name as shown, so "no name" finds the unnamed; who told them is there only with people
+    search: (r) => `${nameOf(r) ?? 'No name'} ${textOf(r.toldBy) ?? ''} ${r.profileColours ?? ''}`,
     searchLabel: 'Search testers',
     emptyText: 'No testers yet.',
     columns,
